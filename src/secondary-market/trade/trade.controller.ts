@@ -180,4 +180,16 @@ export class TradeController {
     if (!userId) throw new BadRequestException('Invalid user session');
     return await this.tradeService.settleTrade(tradeId, userId);
   }
+  // =========================================================
+  // CANCEL / ROLLBACK ON-CHAIN TRADE INTENT
+  // =========================================================
+  @Post(':id/cancel-intent')
+  async cancelIntent(
+    @CurrentUser('userId') userId: string,
+    @Param('id') tradeId: string,
+  ) {
+    if (!userId) throw new BadRequestException('Invalid user session');
+
+    return this.tradeService.cancelTradeIntent(tradeId, userId);
+  }
 }

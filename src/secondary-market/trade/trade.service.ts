@@ -428,19 +428,63 @@ export class TradeService {
             throw new BadRequestException('Listing is no longer active');
           }
 
-          const totalPrice =
-            Number(listing.unitsForSale) * Number(listing.pricePerUnit);
+          const asset = await manager.findOne(Asset, {
+            where: { id: listing.assetId },
+          });
+
+          if (!asset || !asset.tokenAddress) {
+            throw new BadRequestException(
+              'Asset or token address not found for oracle price validation.',
+            );
+          }
+
+          // 🛡️ EXACT MIRROR OF SOLIDITY _checkPriceBand LOGIC FOR OFF-CHAIN TRADES
+          const units = Number(listing.unitsForSale);
+          const pricePerUnit = Number(listing.pricePerUnit);
+          const totalPrice = units * pricePerUnit;
+
+          if (units <= 0) {
+            throw new BadRequestException('Invalid purchase amount');
+          }
+
+          try {
+            // totalTradePrice is in 6 decimals (USDC). Multiplying by 1000000000000n scales it to 18 decimals,
+            // matching the 18-decimal scale set by OracleService and the contract.
+            const totalTradePriceBigInt = ethers.parseUnits(
+              totalPrice.toString(),
+              6,
+            );
+            const pricePerToken =
+              (totalTradePriceBigInt * 1000000000000n) / BigInt(units);
+
+            const { min: minPerToken, max: maxPerToken } =
+              await this.blockchainService.getPriceBand(asset.tokenAddress);
+
+            const buffer = minPerToken / 100n; // 1% buffer matching solidity
+            const effectiveMin =
+              minPerToken > buffer ? minPerToken - buffer : 0n;
+            const effectiveMax = maxPerToken + buffer;
+
+            if (pricePerToken < effectiveMin || pricePerToken > effectiveMax) {
+              throw new BadRequestException(
+                'Off-chain trade rejected: Price outside permitted oracle band.',
+              );
+            }
+          } catch (oracleErr: any) {
+            if (oracleErr instanceof BadRequestException) throw oracleErr;
+            this.logger.error(
+              `Oracle price band check failed: ${oracleErr.message}`,
+            );
+            throw new BadRequestException(
+              'Failed to verify trade price against on-chain oracle bands.',
+            );
+          }
 
           const sellerProfile = await this.ownershipService.getInvestorByUserId(
             listing.sellerId,
           );
 
           if (settlementMode === 'ON_CHAIN') {
-            const asset = await manager.findOne(Asset, {
-              where: { id: listing.assetId },
-            });
-            if (!asset) throw new NotFoundException('Asset not found');
-
             const stablecoinAddress = this.configService.get<string>(
               'NEXT_PUBLIC_STABLECOIN_ADDRESS',
             )!;
@@ -793,5 +837,65 @@ export class TradeService {
         'Only LOCKED or PENDING trades can be disputed.',
       );
     return trade;
+  }
+
+  // =========================================================
+  // CANCEL TRADE INTENT & RESTORE LISTING TO ACTIVE
+  // =========================================================
+  async cancelTradeIntent(tradeId: string, userId: string) {
+    return await this.tradeRepo.manager.transaction(
+      async (manager: EntityManager) => {
+        // 1. Fetch and lock ONLY the Trade entity directly without nullable relations
+        const trade = await manager.findOne(Trade, {
+          where: { id: tradeId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!trade) {
+          throw new NotFoundException('Trade intent not found.');
+        }
+
+        // 2. Fetch required relations separately if needed for validation
+        const fullTrade = await manager.findOne(Trade, {
+          where: { id: tradeId },
+          relations: ['buyer', 'buyer.user'],
+        });
+
+        if (fullTrade?.buyer?.user?.id && fullTrade.buyer.user.id !== userId) {
+          throw new ForbiddenException(
+            'Unauthorized to cancel this trade intent.',
+          );
+        }
+
+        if (trade.status !== TradeStatus.PENDING) {
+          return { success: true, message: 'Trade is not in pending state.' };
+        }
+
+        // 3. Update trade status
+        trade.status = TradeStatus.CANCELLED;
+        await manager.save(Trade, trade);
+
+        // 4. Restore the associated listing status back to ACTIVE
+        if (trade.listingId) {
+          const listing = await manager.findOne(SecondaryMarketListing, {
+            where: { id: trade.listingId },
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          if (listing && listing.status === ListingStatus.PENDING) {
+            listing.status = ListingStatus.ACTIVE;
+            await manager.save(SecondaryMarketListing, listing);
+          }
+        }
+
+        this.logger.log(
+          `Trade intent ${tradeId} cancelled and listing restored to ACTIVE.`,
+        );
+        return {
+          success: true,
+          message: 'Trade intent cancelled and listing restored.',
+        };
+      },
+    );
   }
 }

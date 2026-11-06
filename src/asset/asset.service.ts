@@ -737,7 +737,7 @@ export class AssetService {
   }
 
   /**
-   * ✅ UPDATED: Atomic Admin Approval & On-Chain Deployment of Token, Governance, and TreasuryVault Proxy
+   * ✅ UPGRADED: Atomic Admin Approval & On-Chain Deployment with Race Condition Protection
    */
   async approve(assetId: string): Promise<Asset> {
     const asset = await this.assetRepo.findOne({
@@ -746,6 +746,12 @@ export class AssetService {
     });
 
     if (!asset) throw new NotFoundException('Asset not found');
+
+    if (asset.status === AssetStatus.APPROVED && asset.tokenAddress) {
+      throw new BadRequestException(
+        'Asset is already approved and deployed on-chain.',
+      );
+    }
 
     // 🔗 Execute on-chain deployment if addresses are not yet generated
     if (
@@ -762,15 +768,15 @@ export class AssetService {
           await this.blockchainService.deployAssetContract(
             asset.title,
             asset.symbol || 'REMZ',
-            String(asset.tokenSupply ?? 0), // 👈 Fixed TypeScript null-safety error
+            String(asset.tokenSupply ?? 0),
             asset.metadataHash || 'ipfs://default-metadata',
             this.blockchainService.getRegistryAddress(),
-            asset.id, // 👈 Uses asset ID as unique property identifier for the dynamic TreasuryVault proxy
+            asset.id,
           );
 
         asset.tokenAddress = deploymentResult.tokenAddress;
         asset.governanceAddress = deploymentResult.governanceAddress;
-        asset.treasuryAddress = deploymentResult.treasuryAddress; // 👈 Automatically saved to DB
+        asset.treasuryAddress = deploymentResult.treasuryAddress;
 
         this.logger.log(
           `✅ On-chain deployment synced successfully for asset: ${asset.id}`,

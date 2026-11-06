@@ -34,6 +34,7 @@ export class AuthService {
       userId: user.id,
       sub: user.id,
       role: user.role,
+      isActive: user.isActive, // ✅ Added for strategy consistency
     };
 
     const accessToken = this.jwtService.sign(payload);

@@ -10,6 +10,7 @@ import { UserController } from './user.controller';
 import { PartnerModule } from '../partner/partner.module';
 import { InvestorModule } from '../investor/investor.module';
 import { StorageModule } from '../storage/storage.module';
+import { WalletModule } from 'src/wallet/wallet.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { StorageModule } from '../storage/storage.module';
     PartnerModule,
     InvestorModule,
     StorageModule,
+    WalletModule,
 
     JwtModule.registerAsync({
       imports: [ConfigModule],

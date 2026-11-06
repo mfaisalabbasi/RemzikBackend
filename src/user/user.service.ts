@@ -26,6 +26,7 @@ import { KycStatus } from '../kyc/enums/kyc-status.enum';
 import { PartnerService } from '../partner/partner.service';
 import { InvestorService } from '../investor/investor.service';
 import { StorageService } from '../storage/storage.service';
+import { WalletService } from '../wallet/wallet.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
 @Injectable()
@@ -40,6 +41,7 @@ export class UserService {
     private investorService: InvestorService,
     private storageService: StorageService,
     private notificationOrchestrator: NotificationOrchestrator,
+    private walletService: WalletService,
   ) {}
 
   async registerWithKyc(
@@ -97,6 +99,9 @@ export class UserService {
           });
           const savedUser = await manager.save(user);
           savedUserId = savedUser.id;
+
+          // 🛡️ Automatically provision local wallet upon registration for partners & investors
+          await this.walletService.getOrCreateWallet(savedUser.id, manager);
 
           if (savedUser.role === UserRole.PARTNER) {
             await this.partnerService.createProfile(
@@ -193,12 +198,19 @@ export class UserService {
     if (existing) throw new BadRequestException('Email already exists');
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
-    const user = this.userRepo.create({
-      ...dto,
-      email,
-      password: hashedPassword,
+
+    const savedUser = await this.dataSource.transaction(async (manager) => {
+      const user = manager.create(User, {
+        ...dto,
+        email,
+        password: hashedPassword,
+      });
+      const saved = await manager.save(user);
+
+      // 🛡️ Automatically provision local wallet on standard registration too
+      await this.walletService.getOrCreateWallet(saved.id, manager);
+      return saved;
     });
-    const savedUser = await this.userRepo.save(user);
 
     const payload = { sub: savedUser.id, role: savedUser.role };
     const token = this.jwtService.sign(payload);

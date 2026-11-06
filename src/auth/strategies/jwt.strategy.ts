@@ -34,9 +34,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: any) {
-    // We include isActive so the KycGuard can check the global kill-switch
+    const uid = payload.sub || payload.userId;
     return {
-      userId: payload.sub,
+      id: uid,
+      userId: uid,
       role: payload.role,
       isActive: payload.isActive,
     };

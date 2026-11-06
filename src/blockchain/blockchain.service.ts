@@ -1476,4 +1476,27 @@ export class BlockchainService implements OnModuleInit {
     const cleanHash = this.normalizeTxHash(txHash);
     return await this.provider.getTransactionReceipt(cleanHash);
   }
+
+  async getPriceBand(
+    tokenAddress: string,
+  ): Promise<{ min: bigint; max: bigint }> {
+    const oracleAddress = this.configService.get<string>(
+      'PRICE_ORACLE_CONTRACT_ADDRESS',
+    );
+
+    if (!oracleAddress) {
+      throw new Error('PRICE_ORACLE_CONTRACT_ADDRESS is missing.');
+    }
+
+    const oracleContract = new ethers.Contract(
+      oracleAddress,
+      [
+        'function getPriceBand(address token) external view returns (uint256, uint256)',
+      ],
+      this.provider,
+    );
+
+    const [min, max] = await oracleContract.getPriceBand(tokenAddress);
+    return { min: BigInt(min), max: BigInt(max) };
+  }
 }

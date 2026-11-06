@@ -77,7 +77,7 @@ export class WalletService {
     return res;
   }
 
-  private async getOrCreateWallet(
+  async getOrCreateWallet(
     userId: string,
     manager?: EntityManager,
   ): Promise<Wallet> {

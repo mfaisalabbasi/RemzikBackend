@@ -59,6 +59,8 @@ export class AssetController {
     throw new BadRequestException('Invalid status');
   }
 
+  // --- STATIC PARTNER ROUTES (Placed safely above dynamic :id routes) ---
+
   @Get('partner/assets')
   @Roles(UserRole.PARTNER)
   getPartnerAssets(@Req() req) {
@@ -115,18 +117,6 @@ export class AssetController {
     return this.assetService.getPartnerFundingTable(userId);
   }
 
-  @Get()
-  getApproved() {
-    return this.assetService.getApprovedAssets();
-  }
-
-  @Get(':id')
-  getAsset(@Req() req, @Param('id') id: string) {
-    const userId = req.user?.userId || req.user?.id;
-    const isAdmin = req.user?.role === UserRole.ADMIN;
-    return this.assetService.getAssetById(id, userId, isAdmin);
-  }
-
   @Get('partner/funding')
   @Roles(UserRole.PARTNER)
   getPartnerFunding(@Req() req) {
@@ -146,5 +136,21 @@ export class AssetController {
   getPartnerDocuments(@Req() req) {
     const userId = req.user.userId || req.user.id;
     return this.assetService.getPartnerDocuments(userId);
+  }
+
+  // --- GENERAL PUBLIC ENDPOINT ---
+
+  @Get()
+  getApproved() {
+    return this.assetService.getApprovedAssets();
+  }
+
+  // --- DYNAMIC PARAMETER ENDPOINT (Must always be last to prevent route capture conflicts) ---
+
+  @Get(':id')
+  getAsset(@Req() req, @Param('id') id: string) {
+    const userId = req.user?.userId || req.user?.id;
+    const isAdmin = req.user?.role === UserRole.ADMIN;
+    return this.assetService.getAssetById(id, userId, isAdmin);
   }
 }
