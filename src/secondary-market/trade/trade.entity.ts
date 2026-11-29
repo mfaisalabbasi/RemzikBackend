@@ -10,6 +10,7 @@ import {
 } from 'typeorm';
 import { InvestorProfile } from '../../investor/investor.entity';
 import { Asset } from '../../asset/asset.entity';
+import { InvestmentProduct } from '../../asset/investment-product.entity';
 import { TradeStatus } from './enums/trade-status.enum';
 import { SecondaryMarketListing } from '../listing/listing.entity';
 
@@ -24,7 +25,7 @@ export class Trade {
   id: string;
 
   @ManyToOne(() => InvestorProfile, { nullable: true })
-  @Index() // Added index for faster dashboard lookups
+  @Index()
   buyer: InvestorProfile;
 
   @ManyToOne(() => InvestorProfile, { nullable: false })
@@ -32,7 +33,19 @@ export class Trade {
   seller: InvestorProfile;
 
   @ManyToOne(() => Asset, { nullable: false })
+  @Index()
   asset: Asset;
+
+  @ManyToOne(() => InvestmentProduct, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'productId' })
+  product?: InvestmentProduct | null;
+
+  @Index()
+  @Column({ type: 'varchar', nullable: true })
+  productId: string | null;
 
   @Column('int')
   units: number;
@@ -53,7 +66,6 @@ export class Trade {
   @Column()
   listingId: string;
 
-  // 2. Add the relationship
   @ManyToOne(() => SecondaryMarketListing)
   @JoinColumn({ name: 'listingId' })
   listing: SecondaryMarketListing;

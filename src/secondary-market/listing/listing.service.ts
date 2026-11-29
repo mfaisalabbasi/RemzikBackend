@@ -9,6 +9,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Mutex } from 'async-mutex';
+import * as crypto from 'crypto';
 import { SecondaryMarketListing } from './listing.entity';
 import { CreateListingDto } from './dto/create-listing.dto';
 import { OwnershipService } from '../../ownership/ownership.service';
@@ -17,6 +18,7 @@ import { AuditService } from 'src/audit/audit.service';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
 import { BlockchainService } from 'src/blockchain/blockchain.service';
 import { Asset } from 'src/asset/asset.entity';
+import { InvestmentProduct } from 'src/asset/investment-product.entity';
 import { User } from 'src/user/user.entity';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
@@ -30,6 +32,8 @@ export class ListingService {
     private readonly listingRepo: Repository<SecondaryMarketListing>,
     @InjectRepository(Asset)
     private readonly assetRepo: Repository<Asset>,
+    @InjectRepository(InvestmentProduct)
+    private readonly productRepo: Repository<InvestmentProduct>,
     private readonly ownershipService: OwnershipService,
     private readonly auditService: AuditService,
     private readonly blockchainService: BlockchainService,
@@ -39,15 +43,57 @@ export class ListingService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  async getReservedUnits(userId: string, assetId: string): Promise<number> {
-    const activeListings = await this.listingRepo.find({
-      where: {
-        sellerId: userId,
-        assetId: assetId,
-        status: ListingStatus.ACTIVE,
-      },
+  private async resolveTrancheContext(
+    assetId: string,
+    productId?: string | null,
+  ): Promise<{ productId: string | null; tokenAddress: string | null }> {
+    if (productId) {
+      const product = await this.productRepo.findOne({
+        where: { id: productId, asset: { id: assetId } },
+      });
+      if (!product) {
+        throw new BadRequestException(
+          'Selected investment product tranche does not belong to this asset.',
+        );
+      }
+      return {
+        productId: product.id,
+        tokenAddress: product.tokenAddress || null,
+      };
+    }
+
+    const linkedProducts = await this.productRepo.find({
+      where: { asset: { id: assetId } },
+      order: { createdAt: 'ASC' },
     });
 
+    if (linkedProducts.length > 0) {
+      const tokenizedProduct =
+        linkedProducts.find((p) => !!p.tokenAddress) || linkedProducts[0];
+      return {
+        productId: tokenizedProduct.id,
+        tokenAddress: tokenizedProduct.tokenAddress || null,
+      };
+    }
+
+    return { productId: null, tokenAddress: null };
+  }
+
+  async getReservedUnits(
+    userId: string,
+    assetId: string,
+    productId?: string | null,
+  ): Promise<number> {
+    const where: Record<string, any> = {
+      sellerId: userId,
+      assetId,
+      status: ListingStatus.ACTIVE,
+    };
+    if (productId) {
+      where.productId = productId;
+    }
+
+    const activeListings = await this.listingRepo.find({ where });
     return activeListings.reduce((sum, l) => sum + Number(l.unitsForSale), 0);
   }
 
@@ -70,17 +116,25 @@ export class ListingService {
       });
       if (!asset) throw new NotFoundException('Asset not found.');
 
+      const { productId, tokenAddress } = await this.resolveTrancheContext(
+        dto.assetId,
+        dto.productId,
+      );
+
       const savedListing = await this.listingRepo.manager.transaction(
         async (manager: EntityManager) => {
           const listing = manager.create(SecondaryMarketListing, {
             id: listingId,
             sellerId,
             assetId: dto.assetId,
+            productId,
+            tokenAddress,
             unitsForSale: dto.unitsForSale,
             pricePerUnit: dto.pricePerUnit,
+            expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
             status: ListingStatus.ACTIVE,
             blockchainStatus: 'CONFIRMED',
-            txHash: txHash,
+            txHash,
           });
 
           const saved = await manager.save(listing);
@@ -90,7 +144,7 @@ export class ListingService {
               adminId: sellerId,
               targetId: saved.id,
               action: AdminAction.LISTING_CREATED,
-              reason: `Listing confirmed on-chain. TX: ${txHash}`,
+              reason: `Listing confirmed on-chain${productId ? ` (tranche ${productId})` : ''}. TX: ${txHash}`,
             },
             manager,
           );
@@ -98,7 +152,6 @@ export class ListingService {
         },
       );
 
-      // 🛡️ NOTIFICATION: Inform seller listing is active
       try {
         await this.notificationOrchestrator.buildAndSave(
           sellerId,
@@ -107,6 +160,7 @@ export class ListingService {
             title: 'Secondary Market Listing Active',
             message: `Your listing for ${dto.unitsForSale} units of "${asset.title}" is now active on the marketplace.`,
             listingId: savedListing.id,
+            productId: savedListing.productId,
             timestamp: new Date(),
           },
         );
@@ -125,8 +179,13 @@ export class ListingService {
     dto: CreateListingDto,
   ): Promise<string> {
     return await this.listingMutex.runExclusive(async () => {
+      const { productId, tokenAddress } = await this.resolveTrancheContext(
+        dto.assetId,
+        dto.productId,
+      );
+
       return await this.listingRepo.manager.transaction(async (manager) => {
-        await manager
+        const staleQuery = manager
           .createQueryBuilder()
           .delete()
           .from(SecondaryMarketListing)
@@ -139,19 +198,40 @@ export class ListingService {
               threshold: new Date(Date.now() - 10 * 60 * 1000),
             },
           )
-          .andWhere('id NOT IN (SELECT "listingId" FROM "trades")')
-          .execute();
+          .andWhere('id NOT IN (SELECT "listingId" FROM "trades")');
+
+        if (productId) {
+          staleQuery.andWhere('"productId" = :productId', { productId });
+        }
+        await staleQuery.execute();
 
         const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
           sellerId,
           dto.assetId,
         );
 
+        const whereClause = productId
+          ? [
+              {
+                sellerId,
+                assetId: dto.assetId,
+                productId,
+                status: ListingStatus.ACTIVE,
+              },
+              {
+                sellerId,
+                assetId: dto.assetId,
+                productId,
+                status: ListingStatus.PENDING,
+              },
+            ]
+          : [
+              { sellerId, assetId: dto.assetId, status: ListingStatus.ACTIVE },
+              { sellerId, assetId: dto.assetId, status: ListingStatus.PENDING },
+            ];
+
         const existingListings = await manager.find(SecondaryMarketListing, {
-          where: [
-            { sellerId, assetId: dto.assetId, status: ListingStatus.ACTIVE },
-            { sellerId, assetId: dto.assetId, status: ListingStatus.PENDING },
-          ],
+          where: whereClause,
           lock: { mode: 'pessimistic_write' },
         });
 
@@ -179,8 +259,11 @@ export class ListingService {
           id: listingId,
           sellerId,
           assetId: dto.assetId,
+          productId,
+          tokenAddress,
           unitsForSale: dto.unitsForSale,
           pricePerUnit: dto.pricePerUnit,
+          expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
           status: ListingStatus.PENDING,
           blockchainStatus: 'PENDING',
         });
@@ -204,9 +287,18 @@ export class ListingService {
 
       const listing = await this.listingRepo.findOne({
         where: { id: listingId },
-        relations: ['asset'],
+        relations: ['asset', 'product'],
       });
       if (!listing) throw new NotFoundException('Listing record not found.');
+
+      if (!listing.productId) {
+        const resolved = await this.resolveTrancheContext(
+          listing.assetId,
+          null,
+        );
+        listing.productId = resolved.productId;
+        listing.tokenAddress = resolved.tokenAddress;
+      }
 
       listing.status = ListingStatus.ACTIVE;
       listing.blockchainStatus = 'CONFIRMED';
@@ -216,7 +308,6 @@ export class ListingService {
 
       const savedListing = await this.listingRepo.save(listing);
 
-      // 🛡️ NOTIFICATION: Inform seller listing confirmed
       try {
         await this.notificationOrchestrator.buildAndSave(
           listing.sellerId,
@@ -225,6 +316,7 @@ export class ListingService {
             title: 'Listing Confirmed',
             message: `Your listing for "${listing.asset?.title || 'Asset'}" has been confirmed on-chain.`,
             listingId: savedListing.id,
+            productId: savedListing.productId,
             timestamp: new Date(),
           },
         );
@@ -243,7 +335,7 @@ export class ListingService {
   ): Promise<SecondaryMarketListing[]> {
     return this.listingRepo.find({
       where: { assetId, status: ListingStatus.ACTIVE },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
       order: { pricePerUnit: 'ASC' },
     });
   }
@@ -253,7 +345,7 @@ export class ListingService {
   ): Promise<SecondaryMarketListing[]> {
     return this.listingRepo.find({
       where: { sellerId },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
       order: { createdAt: 'DESC' },
     });
   }
@@ -261,7 +353,7 @@ export class ListingService {
   async getAllActiveListings(): Promise<SecondaryMarketListing[]> {
     return this.listingRepo.find({
       where: { status: ListingStatus.ACTIVE },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
       order: { createdAt: 'DESC' },
     });
   }
@@ -269,7 +361,7 @@ export class ListingService {
   async getListingById(id: string): Promise<SecondaryMarketListing> {
     const listing = await this.listingRepo.findOne({
       where: { id },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
     });
     if (!listing) throw new NotFoundException('Listing not found');
     return listing;
@@ -278,7 +370,7 @@ export class ListingService {
   async cancelListing(listingId: string, userId: string): Promise<void> {
     const listing = await this.listingRepo.findOne({
       where: { id: listingId, sellerId: userId },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
     });
     if (!listing) throw new NotFoundException('Listing not found');
 
@@ -286,7 +378,6 @@ export class ListingService {
       await this.listingRepo.delete({ id: listingId });
       this.logger.log(`Listing ${listingId} successfully removed from DB.`);
 
-      // 🛡️ NOTIFICATION: Inform seller listing cancelled
       try {
         await this.notificationOrchestrator.buildAndSave(
           userId,
@@ -295,6 +386,7 @@ export class ListingService {
             title: 'Listing Cancelled',
             message: `Your listing for "${listing.asset?.title || 'Asset'}" has been cancelled successfully.`,
             listingId,
+            productId: listing.productId,
             timestamp: new Date(),
           },
         );

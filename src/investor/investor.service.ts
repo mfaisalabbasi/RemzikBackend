@@ -9,10 +9,7 @@ import { Repository, EntityManager } from 'typeorm';
 import { InvestorProfile } from './investor.entity';
 import { User } from '../user/user.entity';
 import { Ownership } from '../ownership/ownership.entity';
-import {
-  Distribution,
-  DistributionMode,
-} from '../distribution/distribution.entity';
+import { Distribution } from '../distribution/distribution.entity';
 import { WalletService } from 'src/wallet/wallet.service';
 import { InvestmentService } from 'src/investment/investment.service';
 import { InvestmentStatus } from 'src/investment/enums/investment-status.enum';
@@ -50,22 +47,58 @@ export class InvestorService {
 
     const holdings = await this.ownershipRepo.find({
       where: { investorId: profile.id },
-      relations: ['asset'],
+      relations: ['asset', 'asset.products', 'product'],
     });
 
-    return holdings.map((h) => ({
-      id: h.id,
-      assetId: h.assetId,
-      assetTitle: h.asset?.title || 'Real Estate Unit',
-      image:
-        (h.asset as any).image ||
-        (h.asset as any).imageUrl ||
-        '/slider/real-estate.jpg',
-      quantity: Number(h.units),
-      avgPrice: 0,
-      pnl: 0,
-      tokenAddress: h.asset?.tokenAddress || '',
-    }));
+    return holdings
+      .filter((h) => Number(h.units) > 0)
+      .map((h) => {
+        const products = h.asset?.products || [];
+        const matchedProduct =
+          h.product ||
+          (h.productId ? products.find((p) => p.id === h.productId) : null) ||
+          null;
+
+        const latestTokenized = [...products]
+          .filter((p) => Boolean(p.tokenAddress))
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+          )[0];
+
+        const resolvedProduct = matchedProduct || latestTokenized || null;
+        const unitPrice = Number((resolvedProduct as any)?.unitPrice ?? 0);
+        const avgPrice = Number((h as any).avgPrice ?? unitPrice ?? 0);
+
+        return {
+          id: h.id,
+          assetId: h.assetId,
+          productId: matchedProduct?.id ?? h.productId ?? null,
+          productName: matchedProduct?.productName ?? null,
+          assetTitle: h.asset?.title || 'Real Estate Unit',
+          image:
+            (h.asset as any).image ||
+            (h.asset as any).imageUrl ||
+            '/slider/real-estate.jpg',
+          quantity: Number(h.units),
+          avgPrice,
+          currentPrice: unitPrice || avgPrice,
+          pnl: 0,
+          tokenAddress:
+            matchedProduct?.tokenAddress ||
+            (h.asset as any)?.tokenAddress ||
+            latestTokenized?.tokenAddress ||
+            '',
+          product: matchedProduct
+            ? {
+                id: matchedProduct.id,
+                productName: matchedProduct.productName,
+                tokenAddress: matchedProduct.tokenAddress || null,
+                unitPrice: unitPrice || null,
+              }
+            : null,
+        };
+      });
   }
 
   async createProfile(
@@ -125,7 +158,7 @@ export class InvestorService {
     const distRecords = profileRecord
       ? await this.distributionRepo.find({
           where: { investor: { id: profileRecord.id } },
-          relations: ['asset'],
+          relations: ['asset', 'product'],
           order: { createdAt: 'DESC' },
         })
       : [];
@@ -147,10 +180,10 @@ export class InvestorService {
       totalInvested,
       portfolioValue: totalInvested,
       activeInvestments: investments.length,
-      investments: investments.map((inv) => {
+      investments: investments.map((inv: any) => {
         const invAssetId = inv.asset?.id || inv.assetId;
         const matchingDist = distRecords.find(
-          (d) =>
+          (d: any) =>
             d.distributionMode === 'ON_CHAIN' &&
             d.status !== 'PAID' &&
             ((invAssetId && d.asset?.id === invAssetId) ||
@@ -171,14 +204,48 @@ export class InvestorService {
 
         const resolvedStatus = effectiveDist?.status || inv.status;
 
+        const products = Array.isArray(inv.asset?.products)
+          ? inv.asset.products
+          : [];
+        const matchedProduct =
+          inv.product ||
+          (matchingDist as any)?.product ||
+          (inv.productId
+            ? products.find((p: any) => p.id === inv.productId)
+            : null) ||
+          (inv.expectedTokenAddress
+            ? products.find(
+                (p: any) =>
+                  p.tokenAddress &&
+                  p.tokenAddress.toLowerCase() ===
+                    String(inv.expectedTokenAddress).toLowerCase(),
+              )
+            : null) ||
+          null;
+
+        const productId =
+          matchedProduct?.id ??
+          inv.productId ??
+          (matchingDist as any)?.productId ??
+          null;
+        const trancheName =
+          matchedProduct?.productName ??
+          inv.trancheName ??
+          inv.productName ??
+          null;
+
         return {
           id: inv.id,
+          assetId: invAssetId,
+          productId,
+          productName: trancheName,
+          trancheName,
           assetTitle: inv.assetTitle || inv.asset?.title || 'Asset',
           amountInvested: Number(inv.amount),
           status: resolvedStatus,
           distStatus: resolvedStatus,
           image: inv.image || inv.asset?.imageUrl || '/slider/real-estate.jpg',
-          roi: inv.roi,
+          roi: matchedProduct?.expectedYield ?? inv.roi,
           batchId: effectiveDist?.batchId || inv.batchId || undefined,
           distributionMode:
             effectiveDist?.distributionMode ||

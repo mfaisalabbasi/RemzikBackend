@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
@@ -12,12 +13,22 @@ import { WalletService } from 'src/wallet/wallet.service';
 import { LedgerSource } from 'src/ledger/enums/ledger-source.enum';
 import { PayoutStatus } from './enums/payout-status.enum';
 import { Investment } from 'src/investment/investment.entity';
+import { Asset } from 'src/asset/asset.entity';
 import { AssetIncome } from 'src/asset/asset-income.entity';
+import { InvestmentProduct } from 'src/asset/investment-product.entity';
 import { BlockchainService } from 'src/blockchain/blockchain.service';
 import { ethers } from 'ethers';
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { StandardMerkleTree } from '@openzeppelin/merkle-tree';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+import { OrganizationService } from 'src/organization/organization.service';
+import { OrganizationAuditService } from 'src/organization/audit.service';
+import { OrganizationRole } from 'src/organization/enums/organization.enums';
+
+const DISTRIBUTION_TRIGGER_ROLES: OrganizationRole[] = [
+  OrganizationRole.ORG_ADMIN,
+  OrganizationRole.FINANCE,
+];
 
 @Injectable()
 export class DistributionService {
@@ -35,9 +46,34 @@ export class DistributionService {
     private readonly dataSource: DataSource,
     private readonly blockchainService: BlockchainService,
     private readonly notificationOrchestrator: NotificationOrchestrator,
+    private readonly orgService: OrganizationService,
+    private readonly auditService: OrganizationAuditService,
   ) {}
 
-  // OpenZeppelin standard tree generator using structured leaf values [address, uint256]
+  private resolveTokenAddressForAsset(
+    asset: any,
+    productId?: string | null,
+  ): string | undefined {
+    const products: InvestmentProduct[] = Array.isArray(asset?.products)
+      ? asset.products
+      : [];
+
+    if (productId) {
+      const matched = products.find((p) => p.id === productId);
+      if (matched?.tokenAddress) {
+        return matched.tokenAddress;
+      }
+    }
+
+    const tokenized = [...products]
+      .filter((p) => Boolean(p?.tokenAddress))
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+    return tokenized[0]?.tokenAddress ?? asset?.tokenAddress ?? undefined;
+  }
+
   private generateMerkleTreeFromEntries(
     entries: Array<{ address: string; weiAmount: string }>,
   ): {
@@ -54,7 +90,60 @@ export class DistributionService {
     return { root: tree.root, proofs };
   }
 
-  async triggerDistributionFromIncome(incomeId: string, partnerUserId: string) {
+  private async authorizeAssetDistributionActor(
+    userId: string,
+    asset: Asset | undefined,
+    requestedOrgId?: string,
+  ): Promise<{
+    organizationId: string | null;
+    orgRole: OrganizationRole | null;
+    walletOwnerUserId: string;
+  }> {
+    if (!asset) {
+      throw new NotFoundException('Underlying asset not found.');
+    }
+
+    const targetOrgId = requestedOrgId || asset.organizationId || undefined;
+    const activeOrg = await this.orgService.getActiveMembershipForUser(
+      userId,
+      targetOrgId,
+    );
+
+    if (activeOrg && asset.organizationId === activeOrg.organization.id) {
+      if (!DISTRIBUTION_TRIGGER_ROLES.includes(activeOrg.membership.role)) {
+        throw new ForbiddenException(
+          `Role ${activeOrg.membership.role} cannot trigger yield distributions. Required: ORG_ADMIN or FINANCE.`,
+        );
+      }
+
+      const walletOwnerUserId = asset.partner?.user?.id || userId;
+
+      return {
+        organizationId: activeOrg.organization.id,
+        orgRole: activeOrg.membership.role,
+        walletOwnerUserId,
+      };
+    }
+
+    if (asset.partner?.user?.id === userId) {
+      return {
+        organizationId: asset.organizationId || null,
+        orgRole: null,
+        walletOwnerUserId: userId,
+      };
+    }
+
+    throw new ForbiddenException(
+      'Unauthorized access: Asset organization or partner ownership mismatch.',
+    );
+  }
+
+  async triggerDistributionFromIncome(
+    incomeId: string,
+    partnerUserId: string,
+    productId?: string | null,
+    requestedOrgId?: string,
+  ) {
     if (!partnerUserId) {
       throw new BadRequestException(
         'Partner authentication identity context is missing.',
@@ -84,23 +173,24 @@ export class DistributionService {
         relations: ['asset', 'asset.partner', 'asset.partner.user'],
       });
 
-      if (
-        !fullAssetContext ||
-        fullAssetContext.asset?.partner?.user?.id !== partnerUserId
-      ) {
-        throw new BadRequestException(
-          'Unauthorized access: Asset partner profile ownership mismatch.',
-        );
-      }
+      await this.authorizeAssetDistributionActor(
+        partnerUserId,
+        fullAssetContext?.asset,
+        requestedOrgId,
+      );
+
+      const resolvedProductId = productId ?? (income as any).productId ?? null;
 
       income.isDistributed = true;
       await manager.save(income);
 
       return this.triggerYieldDistribution(
         partnerUserId,
-        fullAssetContext.asset.id,
+        fullAssetContext!.asset.id,
         Number(income.netAmount),
         manager,
+        resolvedProductId,
+        requestedOrgId,
       );
     });
   }
@@ -110,26 +200,56 @@ export class DistributionService {
     assetId: string,
     totalAmount: number,
     existingManager?: EntityManager,
+    productId?: string | null,
+    requestedOrgId?: string,
   ) {
     let batchIdResult = '';
+    let auditedOrgId: string | null = null;
+    let auditedOrgRole: OrganizationRole | null = null;
+    const resolvedProductId = productId ?? null;
 
     const work = async (manager: EntityManager) => {
-      const partnerBalance =
-        await this.walletService.getAvailableBalance(partnerUserId);
+      const asset = await manager.findOne(Asset, {
+        where: { id: assetId },
+        relations: ['partner', 'partner.user'],
+      });
+
+      const auth = await this.authorizeAssetDistributionActor(
+        partnerUserId,
+        asset || undefined,
+        requestedOrgId,
+      );
+      auditedOrgId = auth.organizationId;
+      auditedOrgRole = auth.orgRole;
+
+      const partnerBalance = await this.walletService.getAvailableBalance(
+        auth.walletOwnerUserId,
+      );
       if (partnerBalance < totalAmount) {
         throw new BadRequestException(
           `Insufficient wallet balance. Needed: SAR ${totalAmount}, Available: SAR ${partnerBalance}.`,
         );
       }
 
-      const currentHolders = await manager.find(Ownership, {
-        where: { assetId: assetId, units: MoreThan(0) },
-        relations: ['asset', 'investor', 'investor.user'],
+      const ownershipWhere: any = resolvedProductId
+        ? { assetId, productId: resolvedProductId, units: MoreThan(0) }
+        : { assetId, units: MoreThan(0) };
+
+      let currentHolders = await manager.find(Ownership, {
+        where: ownershipWhere,
+        relations: ['asset', 'product', 'investor', 'investor.user'],
       });
+
+      if (currentHolders.length === 0 && resolvedProductId) {
+        currentHolders = await manager.find(Ownership, {
+          where: { assetId, units: MoreThan(0) },
+          relations: ['asset', 'product', 'investor', 'investor.user'],
+        });
+      }
 
       if (currentHolders.length === 0) {
         throw new BadRequestException(
-          'No eligible investors found for this asset.',
+          'No eligible investors found for this asset or tranche.',
         );
       }
 
@@ -145,6 +265,7 @@ export class DistributionService {
       for (let i = 0; i < currentHolders.length; i++) {
         const holder = currentHolders[i];
         const isLastInvestor = i === currentHolders.length - 1;
+        const holderProductId = resolvedProductId ?? holder.productId ?? null;
 
         let grossUserYield = 0;
 
@@ -164,6 +285,10 @@ export class DistributionService {
         await manager.save(
           manager.create(Distribution, {
             asset: holder.asset,
+            product: holderProductId
+              ? ({ id: holderProductId } as InvestmentProduct)
+              : null,
+            productId: holderProductId,
             investor: holder.investor,
             amount: grossUserYield,
             period: new Date().toISOString(),
@@ -177,6 +302,7 @@ export class DistributionService {
       return {
         success: true,
         batchId,
+        productId: resolvedProductId,
         status: 'PENDING_ADMIN_APPROVAL',
         totalGrossAmount: totalAmount,
         investorCount: currentHolders.length,
@@ -187,7 +313,23 @@ export class DistributionService {
       ? await work(existingManager)
       : await this.dataSource.transaction(work);
 
-    // 🛡️ NOTIFICATION: Inform partner that distribution batch was created
+    if (auditedOrgId && partnerUserId) {
+      await this.auditService.record({
+        organizationId: auditedOrgId,
+        actorUserId: partnerUserId,
+        actorOrgRole: auditedOrgRole,
+        action: 'DISTRIBUTION_BATCH_TRIGGERED',
+        entityType: 'DistributionBatch',
+        entityId: batchIdResult,
+        metadata: {
+          assetId,
+          productId: resolvedProductId,
+          totalGrossAmount: totalAmount,
+          investorCount: res.investorCount,
+        },
+      });
+    }
+
     try {
       await this.notificationOrchestrator.buildAndSave(
         partnerUserId,
@@ -196,6 +338,7 @@ export class DistributionService {
           title: 'Distribution Batch Created',
           message: `Yield distribution batch ${batchIdResult} for SAR ${totalAmount} has been submitted for approval.`,
           batchId: batchIdResult,
+          productId: resolvedProductId,
           amount: totalAmount,
           timestamp: new Date(),
         },
@@ -209,12 +352,18 @@ export class DistributionService {
     return res;
   }
 
-  async approveDistributionBatch(batchId: string) {
+  async approveDistributionBatch(
+    batchId: string,
+    actorUserId?: string,
+    requestedOrgId?: string,
+  ) {
     let merkleMetadata: {
       merkleRoot: string;
       totalOnChainAmount: number;
     } | null = null;
-    let assetAddress: string;
+    let assetAddress = '';
+    let batchProductId: string | null = null;
+    let batchOrgId: string | null = null;
 
     const cleanBatchId = batchId.trim();
 
@@ -227,6 +376,8 @@ export class DistributionService {
           'asset',
           'asset.partner',
           'asset.partner.user',
+          'asset.products',
+          'product',
         ],
       });
 
@@ -238,9 +389,17 @@ export class DistributionService {
         `[ApproveBatch] Found ${pendingPayouts.length} pending payouts for batch ${cleanBatchId}`,
       );
 
+      batchOrgId =
+        pendingPayouts[0].asset?.organizationId || requestedOrgId || null;
       const partnerUserId = pendingPayouts[0].asset.partner.user.id;
       const assetTitle = pendingPayouts[0].asset.title;
-      assetAddress = pendingPayouts[0].asset.tokenAddress;
+      batchProductId =
+        pendingPayouts[0].productId ?? pendingPayouts[0].product?.id ?? null;
+      assetAddress =
+        this.resolveTokenAddressForAsset(
+          pendingPayouts[0].asset,
+          batchProductId,
+        ) || '';
 
       const totalGrossAmount = pendingPayouts.reduce(
         (sum, p) => sum + Number(p.amount),
@@ -366,7 +525,6 @@ export class DistributionService {
           });
         }
 
-        // 🛡️ SORT DETERMINISTICALLY BY ADDRESS TO ENSURE STABLE MERKLE INDICES
         onChainEntries.sort((a, b) => a.address.localeCompare(b.address));
 
         const { root: merkleRoot, proofs } = this.generateMerkleTreeFromEntries(
@@ -383,7 +541,6 @@ export class DistributionService {
           entry.payout.status = 'READY' as PayoutStatus;
           entry.payout.distributionMode = DistributionMode.ON_CHAIN;
 
-          // Updated to persist net amount to DB so proof generation matches perfectly
           await manager.query(
             `UPDATE distributions SET "merkleProof" = $1::jsonb, amount = $2, status = 'READY', "distributionMode" = 'ON_CHAIN' WHERE id = $3`,
             [JSON.stringify(proofArray), entry.payout.amount, entry.payout.id],
@@ -403,6 +560,7 @@ export class DistributionService {
           remzikRevenue: platformFee,
           netInvestorPayout: totalNetToInvestors,
           batchId: cleanBatchId,
+          productId: batchProductId,
           assetAddress: assetAddress,
           offChainCount: offChainList.length,
           onChainCount: onChainList.length,
@@ -411,6 +569,29 @@ export class DistributionService {
         },
       };
     });
+
+    const auditActorId = actorUserId;
+    if (batchOrgId && auditActorId) {
+      const membership = await this.orgService.getActiveMembershipForUser(
+        auditActorId,
+        batchOrgId,
+      );
+      await this.auditService.record({
+        organizationId: batchOrgId,
+        actorUserId: auditActorId,
+        actorOrgRole: membership?.membership.role ?? null,
+        action: 'DISTRIBUTION_BATCH_APPROVED',
+        entityType: 'DistributionBatch',
+        entityId: cleanBatchId,
+        metadata: {
+          totalGross: result.summary.totalGross,
+          remzikRevenue: result.summary.remzikRevenue,
+          netInvestorPayout: result.summary.netInvestorPayout,
+          offChainCount: result.summary.offChainCount,
+          onChainCount: result.summary.onChainCount,
+        },
+      });
+    }
 
     try {
       if (result.summary.merkleRoot) {
@@ -455,10 +636,36 @@ export class DistributionService {
     return result;
   }
 
-  async getGlobalPendingBatches() {
+  async getGlobalPendingBatches(requestedOrgId?: string) {
+    if (requestedOrgId) {
+      return this.dataSource.query(
+        `
+        SELECT 
+          d."batchId", 
+          d."productId",
+          p."productName" as "trancheName",
+          a."title" as "assetTitle",
+          d."period",
+          COUNT(d.id)::int as "investorCount", 
+          SUM(d.amount)::float as "totalAmount",
+          MIN(d."createdAt") as "requestedAt"
+        FROM distributions d
+        JOIN assets a ON d."assetId" = a.id
+        LEFT JOIN investment_products p ON d."productId" = p.id
+        WHERE d.status::text IN ('PENDING', 'PENDING_CLAIM')
+          AND a."organizationId"::text = $1
+        GROUP BY d."batchId", d."productId", p."productName", a."title", d."period"
+        ORDER BY "requestedAt" ASC
+      `,
+        [requestedOrgId],
+      );
+    }
+
     return this.dataSource.query(`
       SELECT 
         d."batchId", 
+        d."productId",
+        p."productName" as "trancheName",
         a."title" as "assetTitle",
         d."period",
         COUNT(d.id)::int as "investorCount", 
@@ -466,26 +673,57 @@ export class DistributionService {
         MIN(d."createdAt") as "requestedAt"
       FROM distributions d
       JOIN assets a ON d."assetId" = a.id
+      LEFT JOIN investment_products p ON d."productId" = p.id
       WHERE d.status::text IN ('PENDING', 'PENDING_CLAIM')
-      GROUP BY d."batchId", a."title", d."period"
+      GROUP BY d."batchId", d."productId", p."productName", a."title", d."period"
       ORDER BY "requestedAt" ASC
     `);
   }
 
-  async rejectDistributionBatch(batchId: string, reason: string) {
+  async rejectDistributionBatch(
+    batchId: string,
+    reason: string,
+    actorUserId?: string,
+    requestedOrgId?: string,
+  ) {
     const cleanBatchId = batchId.trim();
-    return await this.distributionRepo.delete({
+
+    const sample = await this.distributionRepo.findOne({
+      where: { batchId: cleanBatchId, status: PayoutStatus.PENDING },
+      relations: ['asset'],
+    });
+
+    const batchOrgId = sample?.asset?.organizationId || requestedOrgId || null;
+
+    const deleted = await this.distributionRepo.delete({
       batchId: cleanBatchId,
       status: PayoutStatus.PENDING,
     });
+
+    if (batchOrgId && actorUserId) {
+      const membership = await this.orgService.getActiveMembershipForUser(
+        actorUserId,
+        batchOrgId,
+      );
+      await this.auditService.record({
+        organizationId: batchOrgId,
+        actorUserId,
+        actorOrgRole: membership?.membership.role ?? null,
+        action: 'DISTRIBUTION_BATCH_REJECTED',
+        entityType: 'DistributionBatch',
+        entityId: cleanBatchId,
+        metadata: { reason },
+      });
+    }
+
+    return deleted;
   }
 
   async getUserMerkleProof(batchId: string, userId: string) {
     const cleanBatchId = batchId.trim();
 
-    // Fetch the specific user's on-chain distribution record and pre-calculated proof directly from DB
     const rows = await this.dataSource.query(
-      `SELECT d.id, d."batchId", d.amount, d."merkleProof", u."walletAddress", d.status
+      `SELECT d.id, d."batchId", d."productId", d.amount, d."merkleProof", u."walletAddress", d.status
        FROM distributions d
        JOIN "investor_profiles" i ON d."investorId" = i.id
        JOIN "users" u ON i."userId" = u.id
@@ -521,7 +759,6 @@ export class DistributionService {
       );
     }
 
-    // Convert stored net amount to exact wei string matching on-chain submission
     const weiAmountString = ethers
       .parseUnits(amtFloat.toFixed(2), this.TOKEN_DECIMALS)
       .toString();
@@ -530,6 +767,7 @@ export class DistributionService {
 
     return {
       batchId: cleanBatchId,
+      productId: record.productId || null,
       account: normalizedAddress,
       amount: weiAmountString,
       proof: record.merkleProof,
@@ -571,7 +809,6 @@ export class DistributionService {
       return { success: true, status: PayoutStatus.PAID };
     });
 
-    // 🛡️ NOTIFICATION: Inform investor of successful claim (with explicit error logging)
     try {
       this.logger.log(
         `📢 Triggering distribution.claimed notification for user: ${userId}`,
@@ -612,7 +849,7 @@ export class DistributionService {
 
     return await this.distributionRepo.find({
       where: { investor: { id: investor.id } },
-      relations: ['asset'],
+      relations: ['asset', 'product'],
       order: { createdAt: 'DESC' },
     });
   }

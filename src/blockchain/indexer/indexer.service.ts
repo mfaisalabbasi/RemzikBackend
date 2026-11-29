@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import { IndexerRouter } from './indexer.router';
 import { ChainEventLog } from '../chain-event-log.entity';
 import { BlockchainService } from '../blockchain.service';
-import { Asset } from '../../asset/asset.entity';
+import { InvestmentProduct } from '../../asset/investment-product.entity';
 import { ethers } from 'ethers';
 
 @Injectable()
@@ -57,7 +57,7 @@ export class IndexerService implements OnModuleInit {
     const lastLog = lastLogs.length > 0 ? lastLogs[0] : null;
 
     // 🛡️ Ensure startBlock is never negative or invalid
-    let calculatedStart = lastLog
+    const calculatedStart = lastLog
       ? Number(lastLog.blockNumber) + 1
       : Number(process.env.START_BLOCK || latestBlock - 50);
 
@@ -73,14 +73,14 @@ export class IndexerService implements OnModuleInit {
     // Prevent massive batch queries by capping `toBlock` based on MAX_BLOCK_RANGE
     const toBlock = Math.min(latestBlock, startBlock + this.MAX_BLOCK_RANGE);
 
-    // 🛡️ Track core system contracts and active assets dynamically
+    // 🛡️ Track core system contracts and active product tranches dynamically
     const registryAddress = this.blockchainService.getRegistryAddress();
     const factoryAddress = this.blockchainService.getFactoryAddress();
     const marketplaceAddress = this.blockchainService.getMarketplaceAddress?.();
     const yieldNotaryAddress = process.env.YIELD_NOTARY_ADDRESS;
 
-    const assetRepo = this.dataSource.getRepository(Asset);
-    const activeAssets = await assetRepo.find({
+    const productRepo = this.dataSource.getRepository(InvestmentProduct);
+    const activeProducts = await productRepo.find({
       select: ['tokenAddress', 'treasuryAddress', 'governanceAddress'],
     });
 
@@ -88,7 +88,7 @@ export class IndexerService implements OnModuleInit {
     const contractLabels: Record<string, string> = {};
     const trackedAddresses: string[] = [];
 
-    const trackAddress = (addr: string | undefined, label: string) => {
+    const trackAddress = (addr: string | null | undefined, label: string) => {
       if (addr && ethers.isAddress(addr)) {
         const lower = addr.toLowerCase();
         contractLabels[lower] = label;
@@ -103,10 +103,10 @@ export class IndexerService implements OnModuleInit {
     trackAddress(marketplaceAddress, 'Marketplace');
     trackAddress(yieldNotaryAddress, 'YieldNotary');
 
-    activeAssets.forEach((a) => {
-      trackAddress(a.tokenAddress, 'AssetToken');
-      trackAddress(a.treasuryAddress, 'TreasuryVault');
-      trackAddress(a.governanceAddress, 'PropertyGovernance');
+    activeProducts.forEach((p) => {
+      trackAddress(p.tokenAddress, 'AssetToken');
+      trackAddress(p.treasuryAddress, 'TreasuryVault');
+      trackAddress(p.governanceAddress, 'PropertyGovernance');
     });
 
     // Fetch logs filtered strictly to Remzik protocol contracts to protect node performance
@@ -152,7 +152,7 @@ export class IndexerService implements OnModuleInit {
         eventName: routedEventName,
         contractName: matchedContractName,
         blockNumber: log.blockNumber,
-        logIndex: log.index, // 👈 Saved directly as a first-class column
+        logIndex: log.index,
         eventData: {
           contractName: matchedContractName,
           topics: log.topics,

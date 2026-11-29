@@ -4,15 +4,16 @@ import {
   Column,
   ManyToOne,
   JoinColumn,
-  Unique,
+  Index,
   CreateDateColumn,
   UpdateDateColumn,
 } from 'typeorm';
 import { InvestorProfile } from '../investor/investor.entity';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
 
 @Entity('ownerships')
-@Unique(['investorId', 'assetId']) // use foreign keys for uniqueness
+@Index(['investorId', 'assetId', 'productId'])
 export class Ownership {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -21,21 +22,37 @@ export class Ownership {
    * Who owns
    */
   @ManyToOne(() => InvestorProfile, { nullable: false })
-  @JoinColumn({ name: 'investorId' }) // maps relation to investorId column
+  @JoinColumn({ name: 'investorId' })
   investor: InvestorProfile;
 
+  @Index()
   @Column()
-  investorId: string; // foreign key column
+  investorId: string;
 
   /**
    * What asset
    */
   @ManyToOne(() => Asset, { nullable: false })
-  @JoinColumn({ name: 'assetId' }) // maps relation to assetId column
+  @JoinColumn({ name: 'assetId' })
   asset: Asset;
 
+  @Index()
   @Column()
-  assetId: string; // foreign key column
+  assetId: string;
+
+  /**
+   * Specific tranche / investment product (nullable for legacy asset-level rows)
+   */
+  @ManyToOne(() => InvestmentProduct, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'productId' })
+  product?: InvestmentProduct | null;
+
+  @Index()
+  @Column({ type: 'varchar', nullable: true })
+  productId: string | null;
 
   /**
    * Number of shares owned

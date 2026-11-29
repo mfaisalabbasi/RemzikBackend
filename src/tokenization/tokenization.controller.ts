@@ -11,6 +11,15 @@ import { UserRole } from '../user/enums/user-role.enum';
 export class TokenizationController {
   constructor(private readonly service: TokenizationService) {}
 
+  @Post('products/:productId')
+  @Roles(UserRole.ADMIN)
+  tokenizeProduct(
+    @Param('productId') productId: string,
+    @Body() dto: CreateTokenizationDto,
+  ) {
+    return this.service.tokenizeProduct(productId, dto);
+  }
+
   @Post(':assetId')
   @Roles(UserRole.ADMIN)
   tokenize(

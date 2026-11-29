@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { GovernanceProposal } from './governance.entity';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { ethers } from 'ethers';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
@@ -22,25 +23,64 @@ export class GovernanceService {
     private notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  /**
-   * Submit proposal to the blockchain
-   * 2. Parse the on-chain proposalId from logs
-   * 3. Save proposal record with proposalId in the database
-   */
-  async proposeAction(assetId: string, description: string, duration: number) {
+  private resolveProductAndGovernance(
+    asset: Asset | null,
+    productId?: string | null,
+  ): { product: InvestmentProduct | null; governanceAddress?: string } {
+    const products: InvestmentProduct[] = Array.isArray(asset?.products)
+      ? asset.products
+      : [];
+
+    if (productId) {
+      const targetProduct = products.find(
+        (p) => String(p.id) === String(productId),
+      );
+      if (targetProduct?.governanceAddress) {
+        return {
+          product: targetProduct,
+          governanceAddress: targetProduct.governanceAddress,
+        };
+      }
+    }
+
+    const deployed = [...products]
+      .filter((p) => Boolean(p.governanceAddress))
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+
+    return {
+      product: deployed[0] ?? null,
+      governanceAddress: deployed[0]?.governanceAddress ?? undefined,
+    };
+  }
+
+  async proposeAction(
+    assetId: string,
+    description: string,
+    duration: number,
+    productId?: string | null,
+  ) {
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
-      relations: ['partner', 'partner.user'],
+      relations: ['partner', 'partner.user', 'products'],
     });
 
-    if (!asset || !asset.governanceAddress) {
+    const { product, governanceAddress } = this.resolveProductAndGovernance(
+      asset,
+      productId,
+    );
+
+    if (!asset || !governanceAddress) {
       throw new Error('Asset governance contract not found.');
     }
 
+    const resolvedProductId = product?.id ?? productId ?? null;
+
     try {
-      // 1. Submit to blockchain
       const tx = await this.blockchainService.createProposalOnChain(
-        asset.governanceAddress,
+        governanceAddress,
         description,
         duration,
       );
@@ -51,7 +91,6 @@ export class GovernanceService {
         throw new Error('On-chain proposal transaction failed.');
       }
 
-      // 2. Parse the ProposalCreated event from logs to extract proposalId
       let onChainProposalId: number | undefined = undefined;
 
       const govContractInterface = new ethers.Interface([
@@ -61,36 +100,31 @@ export class GovernanceService {
       for (const log of receipt.logs) {
         try {
           const parsed = govContractInterface.parseLog(log as any);
-
           if (parsed?.name === 'ProposalCreated') {
             onChainProposalId = Number(parsed.args.proposalId);
-
             break;
           }
         } catch (e) {}
       }
 
-      // Fallback: Read current proposal count directly from contract if event wasn't matched
       if (onChainProposalId === undefined) {
         const govContract = new ethers.Contract(
-          asset.governanceAddress,
+          governanceAddress,
           ['function proposalCount() view returns (uint256)'],
           this.blockchainService.getProvider(),
         );
-
         onChainProposalId = Number(await govContract.proposalCount());
       }
 
-      // 3. Save to database with the required proposalId
       const savedProposal = await this.proposalRepo.save({
         proposalId: onChainProposalId,
         asset: { id: assetId },
+        productId: resolvedProductId,
         description,
         status: 'PENDING',
         txHash: tx.hash,
       });
 
-      // 🛡️ NOTIFICATION: Inform partner/stakeholders of new proposal
       try {
         const partnerUserId = asset.partner?.user?.id;
         if (partnerUserId) {
@@ -99,9 +133,10 @@ export class GovernanceService {
             'governance.proposal_created',
             {
               title: 'Governance Proposal Created',
-              message: `A new proposal has been submitted for asset "${asset.title}".`,
+              message: `A new proposal has been submitted for asset "${asset.title}"${product?.productName ? ` (${product.productName})` : ''}.`,
               proposalId: onChainProposalId,
               assetId,
+              productId: resolvedProductId,
               timestamp: new Date(),
             },
           );
@@ -117,34 +152,42 @@ export class GovernanceService {
       this.logger.error(
         `Proposal creation failed for asset ${assetId}: ${error.message}`,
       );
-
       throw error;
     }
   }
 
-  /**
-   * Finalizes an existing proposal on the blockchain.
-   */
-  async executeProposal(assetId: string, proposalId: number) {
+  async executeProposal(
+    assetId: string,
+    proposalId: number,
+    productId?: string | null,
+  ) {
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
-      relations: ['partner', 'partner.user'],
+      relations: ['partner', 'partner.user', 'products'],
     });
 
-    if (!asset || !asset.governanceAddress) throw new Error('Asset not found.');
+    const { product, governanceAddress } = this.resolveProductAndGovernance(
+      asset,
+      productId,
+    );
+
+    if (!asset || !governanceAddress) throw new Error('Asset not found.');
+
+    const resolvedProductId = product?.id ?? productId ?? null;
 
     try {
       await this.blockchainService.executeProposalOnChain(
-        asset.governanceAddress,
+        governanceAddress,
         proposalId,
       );
 
-      await this.proposalRepo.update(
-        { asset: { id: assetId }, proposalId },
-        { status: 'EXECUTED' },
-      );
+      const whereClause: any = { asset: { id: assetId }, proposalId };
+      if (resolvedProductId) {
+        whereClause.productId = resolvedProductId;
+      }
 
-      // 🛡️ NOTIFICATION: Inform partner of proposal execution
+      await this.proposalRepo.update(whereClause, { status: 'EXECUTED' });
+
       try {
         const partnerUserId = asset.partner?.user?.id;
         if (partnerUserId) {
@@ -156,6 +199,7 @@ export class GovernanceService {
               message: `Proposal #${proposalId} for asset "${asset.title}" has been successfully executed.`,
               proposalId,
               assetId,
+              productId: resolvedProductId,
               timestamp: new Date(),
             },
           );
@@ -171,15 +215,15 @@ export class GovernanceService {
       this.logger.error(
         `Execution failed for asset ${assetId}: ${error.message}`,
       );
-
       throw error;
     }
   }
 
-  /**
-   * Triggers the liquidation kill-switch on-chain with robust pause-state guards.
-   */
-  async triggerLiquidation(assetId: string, governanceAddress: string) {
+  async triggerLiquidation(
+    assetId: string,
+    governanceAddress: string,
+    productId?: string | null,
+  ) {
     if (!assetId || !governanceAddress) {
       throw new Error('Missing assetId or governanceAddress.');
     }
@@ -189,22 +233,21 @@ export class GovernanceService {
       relations: ['partner', 'partner.user'],
     });
 
+    const proposalWhere: any = productId
+      ? { asset: { id: assetId }, productId }
+      : { asset: { id: assetId } };
+
     try {
-      // On-chain call
       await this.blockchainService.triggerLiquidationOnChain(governanceAddress);
 
-      // Update proposal/governance status
-      await this.proposalRepo.update(
-        { asset: { id: assetId } },
-        { status: 'LIQUIDATED' },
-      );
+      await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
 
-      // Update main Asset status to prevent sync loops
-      await this.assetRepo.update({ id: assetId }, {
-        status: 'LIQUIDATED',
-      } as any);
+      if (!productId) {
+        await this.assetRepo.update({ id: assetId }, {
+          status: 'LIQUIDATED',
+        } as any);
+      }
 
-      // 🛡️ NOTIFICATION: Inform partner of asset liquidation
       try {
         const partnerUserId = asset?.partner?.user?.id;
         if (partnerUserId) {
@@ -215,6 +258,7 @@ export class GovernanceService {
               title: 'Asset Liquidated',
               message: `The liquidation kill-switch has been triggered for asset "${asset?.title || assetId}".`,
               assetId,
+              productId: productId || null,
               timestamp: new Date(),
             },
           );
@@ -234,13 +278,12 @@ export class GovernanceService {
           `⚠️ Asset ${assetId} is already paused/liquidated on-chain. Syncing local database state...`,
         );
 
-        await this.proposalRepo.update(
-          { asset: { id: assetId } },
-          { status: 'LIQUIDATED' },
-        );
-        await this.assetRepo.update({ id: assetId }, {
-          status: 'LIQUIDATED',
-        } as any);
+        await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
+        if (!productId) {
+          await this.assetRepo.update({ id: assetId }, {
+            status: 'LIQUIDATED',
+          } as any);
+        }
 
         return {
           success: true,
@@ -251,7 +294,6 @@ export class GovernanceService {
       this.logger.error(
         `Liquidation failed for asset ${assetId}: ${error.message}`,
       );
-
       throw error;
     }
   }

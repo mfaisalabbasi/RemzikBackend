@@ -1,9 +1,9 @@
+// create-investment.dto.ts
 import {
   IsEnum,
   IsNotEmpty,
   IsNumber,
   IsOptional,
-  IsString,
   IsUUID,
   Min,
 } from 'class-validator';
@@ -18,16 +18,14 @@ export class CreateInvestmentDto {
   @IsNotEmpty()
   assetId!: string;
 
+  @IsOptional()
+  @IsUUID()
+  productId?: string;
+
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(1)
   amount!: number;
 
-  /**
-   * Required only for OFF_CHAIN settlement.
-   *
-   * This is an application-level idempotency/reference ID.
-   * It is NOT a blockchain transaction hash.
-   */
   @IsUUID()
   @IsNotEmpty()
   transactionId!: string;

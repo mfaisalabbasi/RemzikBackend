@@ -1,17 +1,17 @@
-import { forwardRef, Module } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { EventEmitterModule } from '@nestjs/event-emitter'; // ✅ Required for @OnEvent
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { ScheduleModule } from '@nestjs/schedule';
 
-// Modules
+// Core & Domain Modules
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { NotificationsModule } from './notifications/notifications.module';
-
 import { UserModule } from './user/user.module';
 import { AuthModule } from './auth/auth.module';
 import { PartnerModule } from './partner/partner.module';
+import { OrganizationModule } from './organization/organization.module';
 import { AssetModule } from './asset/asset.module';
 import { InvestmentModule } from './investment/investment.module';
 import { KycModule } from './kyc/kyc.module';
@@ -34,11 +34,11 @@ import { BlockchainModule } from './blockchain/blockchain.module';
 import { GovernanceModule } from './governance/governance.module';
 import { RecoveryModule } from './Recovery/recovery.module';
 import { IndexerModule } from './blockchain/indexer/indexer.module';
+
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     EventEmitterModule.forRoot({ global: true }),
-    // ✅ Essential for event-based notifications
     ScheduleModule.forRoot(),
 
     TypeOrmModule.forRootAsync({
@@ -55,11 +55,11 @@ import { IndexerModule } from './blockchain/indexer/indexer.module';
       }),
     }),
 
-    // ✅ All modules imported here, NOT inside TypeORM
     UserModule,
     AnalyticsModule,
     AuthModule,
     PartnerModule,
+    OrganizationModule,
     AssetModule,
     InvestmentModule,
     KycModule,
@@ -80,8 +80,8 @@ import { IndexerModule } from './blockchain/indexer/indexer.module';
     DisputeModule,
     BlockchainModule,
     GovernanceModule,
-    RecoveryModule, // ✅ Governance module added here
-    IndexerModule, // ✅ Indexer module added here
+    RecoveryModule,
+    IndexerModule,
   ],
   controllers: [AppController],
   providers: [AppService],

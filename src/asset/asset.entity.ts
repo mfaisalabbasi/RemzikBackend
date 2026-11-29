@@ -5,16 +5,22 @@ import {
   ManyToOne,
   CreateDateColumn,
   UpdateDateColumn,
-  OneToOne,
   OneToMany,
+  Index,
 } from 'typeorm';
 
 import { PartnerProfile } from 'src/partner/partner.entity';
 import { AssetType } from './enums/asset-type.enum';
 import { AssetStatus } from './enums/asset-status.enum';
-import { AssetToken } from 'src/tokenization/entities/asset-token.entity';
 import { AssetIncome } from './asset-income.entity';
 import { GovernanceProposal } from 'src/governance/governance.entity';
+import { InvestmentProduct } from './investment-product.entity';
+
+const decimalTransformer = {
+  to: (v: number | null | undefined) => v,
+  from: (v: string | null | undefined) =>
+    v === null || v === undefined ? null : parseFloat(v),
+};
 
 @Entity('assets')
 export class Asset {
@@ -22,7 +28,7 @@ export class Asset {
   id!: string;
 
   /**
-   * Partner who submitted the asset
+   * Partner who submitted the physical asset
    */
   @ManyToOne(() => PartnerProfile, (partner) => partner.assets, {
     nullable: false,
@@ -30,7 +36,14 @@ export class Asset {
   partner!: PartnerProfile;
 
   /**
-   * Asset category
+   * Owning organization for institutional data isolation & RBAC
+   */
+  @Index()
+  @Column({ type: 'uuid', nullable: true })
+  organizationId!: string | null;
+
+  /**
+   * Physical asset category
    */
   @Column({
     type: 'enum',
@@ -39,19 +52,19 @@ export class Asset {
   type!: AssetType;
 
   /**
-   * Asset title
+   * Physical property title (e.g., "Rise Tower")
    */
   @Column()
   title!: string;
 
   /**
-   * Description
+   * Property overview & description
    */
   @Column('text')
   description!: string;
 
   /**
-   * Asset valuation (Currency: Scale 2)
+   * Appraised physical property valuation (Currency: Scale 2)
    */
   @Column('decimal', {
     precision: 15,
@@ -64,45 +77,31 @@ export class Asset {
   totalValue!: number;
 
   /**
-   * ✅ NEW: Fixed price per individual token (Currency: Scale 2)
-   */
-  @Column('decimal', {
-    precision: 15,
-    scale: 2,
-    default: 0,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => parseFloat(v),
-    },
-  })
-  unitPrice!: number;
-
-  /**
    * Property gallery images
    */
   @Column('text', { array: true, nullable: true })
-  galleryImages!: string[];
+  galleryImages!: string[] | null;
 
   /**
-   * Legal ownership documents
+   * Legal ownership / title documents
    */
   @Column('text', { array: true, nullable: true })
-  legalDocuments!: string[];
+  legalDocuments!: string[] | null;
 
   /**
-   * Financial / valuation reports
+   * Valuation / financial diligence documents
    */
   @Column('text', { array: true, nullable: true })
-  financialDocuments!: string[];
+  financialDocuments!: string[] | null;
 
   /**
    * Other supporting documents
    */
   @Column('text', { array: true, nullable: true })
-  otherDocuments!: string[];
+  otherDocuments!: string[] | null;
 
   /**
-   * Lifecycle status
+   * Physical property due-diligence status
    */
   @Column({
     type: 'enum',
@@ -112,7 +111,7 @@ export class Asset {
   status!: AssetStatus;
 
   /**
-   * Admin rejection reason
+   * Admin rejection reason for property diligence
    */
   @Column({ type: 'text', nullable: true })
   rejectionReason?: string;
@@ -124,113 +123,26 @@ export class Asset {
   location!: string | null;
 
   /**
-   * Expected yearly yield %
-   */
-  @Column('decimal', {
-    precision: 5,
-    scale: 2,
-    nullable: true,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => parseFloat(v),
-    },
-  })
-  expectedYield!: number | null;
-
-  /**
-   * Annual rental income
+   * Gross property rental income (optional property-level metric)
    */
   @Column('decimal', {
     precision: 15,
     scale: 2,
     nullable: true,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => parseFloat(v),
-    },
+    transformer: decimalTransformer,
   })
   rentalIncome!: number | null;
 
   /**
-   * Property size
+   * Physical property size (e.g., sq.m / sq.ft)
    */
   @Column('decimal', {
     precision: 10,
     scale: 2,
     nullable: true,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => parseFloat(v),
-    },
+    transformer: decimalTransformer,
   })
   assetSize!: number | null;
-
-  /**
-   * ✅ FIX: Precision Update
-   */
-  @Column('decimal', {
-    precision: 20,
-    scale: 4,
-    nullable: true,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => (v ? parseFloat(v) : null),
-    },
-  })
-  tokenSupply!: number | null;
-
-  /**
-   * Total money raised (Currency: Scale 2)
-   */
-  @Column('decimal', {
-    precision: 15,
-    scale: 2,
-    default: 0,
-    transformer: {
-      to: (v: number) => v,
-      from: (v: string) => parseFloat(v),
-    },
-  })
-  funded!: number;
-
-  /**
-   * Count of unique investors
-   */
-  @Column('int', { default: 0 })
-  investors!: number;
-
-  @OneToOne(() => AssetToken, (token) => token.asset)
-  token?: AssetToken;
-
-  /**
-   * ✅ NEW: Link to the deployed Smart Contract address
-   */
-  @Column({ nullable: true })
-  tokenAddress!: string;
-
-  /**
-   * ✅ PHASE 9: Link to the deployed Governance Smart Contract address
-   */
-  @Column({ nullable: true })
-  governanceAddress!: string;
-
-  @Column({ nullable: true })
-  treasuryAddress!: string;
-
-  /**
-   * ✅ NEW: Blockchain Ticker Symbol (e.g., "AYT")
-   */
-  @Column({ nullable: true })
-  symbol!: string;
-
-  /**
-   * ✅ NEW: IPFS Hash for off-chain metadata
-   */
-  @Column({ type: 'text', nullable: true })
-  metadataHash!: string;
-
-  @Column({ type: 'timestamp', nullable: true })
-  lastPriceSync!: Date;
 
   @CreateDateColumn()
   createdAt!: Date;
@@ -239,13 +151,19 @@ export class Asset {
   updatedAt!: Date;
 
   /**
-   * Relationship to Asset Performance Reports
+   * Structured tranches / offerings backed by this physical asset
+   */
+  @OneToMany(() => InvestmentProduct, (product) => product.asset)
+  products!: InvestmentProduct[];
+
+  /**
+   * Property-level income / performance reports
    */
   @OneToMany(() => AssetIncome, (income) => income.asset)
   incomes!: AssetIncome[];
 
   /**
-   * ✅ PHASE 9: Relationship to Governance Proposals
+   * Governance proposals tied to this asset
    */
   @OneToMany(() => GovernanceProposal, (proposal) => proposal.asset)
   governanceProposals!: GovernanceProposal[];

@@ -3,9 +3,12 @@ import {
   Column,
   PrimaryGeneratedColumn,
   ManyToOne,
+  JoinColumn,
   CreateDateColumn,
+  Index,
 } from 'typeorm';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
 
 @Entity('governance_proposals')
 export class GovernanceProposal {
@@ -26,6 +29,17 @@ export class GovernanceProposal {
 
   @ManyToOne(() => Asset, (asset) => asset.governanceProposals)
   asset!: Asset;
+
+  @ManyToOne(() => InvestmentProduct, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'productId' })
+  product?: InvestmentProduct | null;
+
+  @Index()
+  @Column({ type: 'varchar', nullable: true })
+  productId?: string | null;
 
   @CreateDateColumn()
   createdAt!: Date;

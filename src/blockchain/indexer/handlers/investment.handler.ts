@@ -5,6 +5,7 @@ import { InvestmentStatus } from '../../../investment/enums/investment-status.en
 import { OwnershipService } from '../../../ownership/ownership.service';
 import { Ownership } from '../../../ownership/ownership.entity';
 import { Asset } from '../../../asset/asset.entity';
+import { InvestmentProduct } from '../../../asset/investment-product.entity';
 import { InvestorProfile } from '../../../investor/investor.entity';
 import { AssetToken } from '../../../tokenization/entities/asset-token.entity';
 
@@ -39,7 +40,7 @@ export class InvestmentHandler {
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
       // 1. First, check if this specific txHash was already recorded (Idempotency guard)
-      let existingInvestment = await manager.findOne(Investment, {
+      const existingInvestment = await manager.findOne(Investment, {
         where: { txHash },
         lock: { mode: 'pessimistic_write' },
       });
@@ -68,52 +69,58 @@ export class InvestmentHandler {
         return;
       }
 
-      // 3. Resolve Asset & its Token info using tokenAddress stored on Asset entity
-      const asset = await manager.findOne(Asset, {
+      // 3. Resolve InvestmentProduct & underlying Asset using tokenAddress
+      const product = await manager.findOne(InvestmentProduct, {
         where: { tokenAddress },
-        relations: ['token'],
+        relations: ['asset'],
       });
 
-      if (!asset || !asset.token) {
+      const asset = product?.asset;
+      if (!product || !asset) {
         this.logger.error(
-          `❌ Asset or Token not found in DB for address: ${tokenAddress}`,
+          `❌ InvestmentProduct or Asset not found in DB for token address: ${tokenAddress}`,
         );
         return;
       }
 
-      const token = asset.token;
+      const token = await manager.findOne(AssetToken, {
+        where: { product: { id: product.id } },
+      });
+
       const parsedUnits = Number(amountUnits);
-      const totalCost = parsedUnits * Number(token.sharePrice);
+      const unitPrice = Number(token?.sharePrice || product.unitPrice || 0);
+      const totalCost = parsedUnits * unitPrice;
 
-      // Helper function to execute token lock down, funding updates, ownership allocation, and saving
-      const processAssetMutationAndAllocation = async () => {
-        // Decrement available shares atomically
-        const lockedToken = await manager
-          .getRepository(AssetToken)
-          .createQueryBuilder('token')
-          .setLock('pessimistic_write')
-          .where('token.id = :id', { id: token.id })
-          .getOne();
+      // Helper function to execute token lock down, tranche funding updates, ownership allocation, and saving
+      const processProductMutationAndAllocation = async () => {
+        if (token) {
+          const lockedToken = await manager
+            .getRepository(AssetToken)
+            .createQueryBuilder('token')
+            .setLock('pessimistic_write')
+            .where('token.id = :id', { id: token.id })
+            .getOne();
 
-        if (lockedToken) {
-          lockedToken.availableShares = Math.max(
-            0,
-            Number(lockedToken.availableShares) - parsedUnits,
-          );
-          await manager.save(lockedToken);
+          if (lockedToken) {
+            lockedToken.availableShares = Math.max(
+              0,
+              Number(lockedToken.availableShares) - parsedUnits,
+            );
+            await manager.save(lockedToken);
+          }
         }
 
-        // Update Asset Funding Pool metrics
-        asset.funded = Number(asset.funded) + totalCost;
+        // Update InvestmentProduct tranche funding metrics
+        product.funded = Number(product.funded || 0) + totalCost;
 
         const existingOwnership = await manager.findOne(Ownership, {
           where: { investorId: investor.id, assetId: asset.id },
         });
 
         if (!existingOwnership) {
-          asset.investors = (asset.investors || 0) + 1;
+          product.investors = Number(product.investors || 0) + 1;
         }
-        await manager.save(asset);
+        await manager.save(product);
 
         // Allocate shares via OwnershipService atomically
         await this.ownershipService.addShares(
@@ -135,13 +142,11 @@ export class InvestmentHandler {
       });
 
       if (pendingInvestment) {
-        // Link txHash and confirm existing pending intent
         pendingInvestment.txHash = txHash;
         pendingInvestment.status = InvestmentStatus.CONFIRMED;
         await manager.save(pendingInvestment);
 
-        // Execute shared asset reduction and share allocation logic
-        await processAssetMutationAndAllocation();
+        await processProductMutationAndAllocation();
 
         this.logger.log(
           `✅ [InvestmentIndexer] Confirmed pending investment intent ${pendingInvestment.id} | Shares Allocated | Tx: ${txHash}`,
@@ -149,16 +154,15 @@ export class InvestmentHandler {
         return;
       }
 
-      // 5, 6, 7. Self-Healing Path: No API intent found, execute mutations
-      await processAssetMutationAndAllocation();
+      // 5. Self-Healing Path: No API intent found, execute mutations
+      await processProductMutationAndAllocation();
 
-      // 8. Save Confirmed Investment Record (Self-Healed)
       const newInvestment = manager.create(Investment, {
         investor,
         asset: { id: asset.id } as Asset,
         amount: totalCost,
         units: parsedUnits,
-        unitPriceAtPurchase: Number(token.sharePrice),
+        unitPriceAtPurchase: unitPrice,
         status: InvestmentStatus.CONFIRMED,
         txHash,
       });

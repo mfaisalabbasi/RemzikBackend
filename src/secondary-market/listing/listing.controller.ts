@@ -69,7 +69,6 @@ export class ListingController {
     @CurrentUser('userId') userId: string,
     @Param('id') listingId: string,
   ) {
-    // This will execute instantly without blockchain verification delays
     await this.listingService.cancelListing(listingId, userId);
     return { success: true };
   }

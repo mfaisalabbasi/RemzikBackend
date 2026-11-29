@@ -732,7 +732,7 @@ export class AdminService {
   async findAssetDetail(id: string) {
     return await this.assetRepo.findOne({
       where: { id },
-      relations: ['partner', 'token'],
+      relations: ['partner', 'partner.user', 'products'],
     });
   }
 
@@ -981,19 +981,34 @@ export class AdminService {
   /**
    * 🛡️ Upgraded Asset Price Update with mandatory admin audit recording
    */
+  /**
+   * 🛡️ Upgraded Asset/Product Price Update with mandatory admin audit recording
+   */
   async updateAssetPrice(id: string, newPrice: number, adminId: string) {
     return await this.mutex.runExclusive(async () => {
       const asset = await this.assetRepo.findOne({
         where: { id },
-        relations: ['partner', 'partner.user'],
+        relations: ['partner', 'partner.user', 'products'],
       });
       if (!asset) throw new NotFoundException(`Asset record ${id} not found.`);
 
-      const oldPrice = asset.unitPrice;
+      const latestProduct = [...(asset.products || [])].sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      )[0];
+
+      const oldPrice = Number(latestProduct?.unitPrice ?? 0);
 
       const updatedAsset = await this.dataSource.transaction(
         async (manager) => {
-          await manager.update(Asset, id, { unitPrice: newPrice });
+          if (latestProduct) {
+            await manager.update(
+              'investment_products',
+              { id: latestProduct.id },
+              { unitPrice: newPrice },
+            );
+          }
+
           await this.oracleService.syncAssetPriceToOracle(id);
 
           await this.auditService.log(
@@ -1001,16 +1016,19 @@ export class AdminService {
               adminId,
               targetId: id,
               action: AdminAction.APPROVE,
-              reason: `Asset valuation adjusted from SAR ${oldPrice} to SAR ${newPrice}`,
+              reason: `Offering unit price adjusted from SAR ${oldPrice} to SAR ${newPrice}`,
             },
             manager,
           );
 
-          return await manager.findOne(Asset, { where: { id } });
+          return await manager.findOne(Asset, {
+            where: { id },
+            relations: ['products'],
+          });
         },
       );
 
-      // 🛡️ NOTIFICATION: Inform partner of asset price update
+      // 🛡️ NOTIFICATION: Inform partner of price update
       if (asset?.partner?.user?.id) {
         try {
           await this.notificationOrchestrator.buildAndSave(
@@ -1020,8 +1038,7 @@ export class AdminService {
               title: 'Asset Valuation Updated',
               message: `The unit price for "${asset.title}" has been updated from SAR ${oldPrice} to SAR ${newPrice}.`,
               assetId: asset.id,
-              oldPrice,
-              newPrice,
+              unitPrice: newPrice,
               timestamp: new Date(),
             },
           );

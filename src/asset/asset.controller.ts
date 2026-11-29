@@ -6,6 +6,7 @@ import {
   Body,
   Param,
   Req,
+  Headers,
   UseGuards,
   UseInterceptors,
   UploadedFiles,
@@ -27,6 +28,14 @@ import { KycGuard } from 'src/auth/guards/kyc.guard';
 export class AssetController {
   constructor(private readonly assetService: AssetService) {}
 
+  private extractOrgId(
+    headers?: Record<string, string | string[] | undefined>,
+  ): string | undefined {
+    const raw = headers?.['x-organization-id'];
+    if (Array.isArray(raw)) return raw[0]?.trim() || undefined;
+    return typeof raw === 'string' ? raw.trim() || undefined : undefined;
+  }
+
   @Post()
   @UseGuards(KycGuard)
   @Roles(UserRole.PARTNER)
@@ -44,18 +53,35 @@ export class AssetController {
       },
     ),
   )
-  create(@Req() req, @Body() dto: CreateAssetDto, @UploadedFiles() files) {
+  create(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() dto: CreateAssetDto,
+    @UploadedFiles() files,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.createAsset(userId, dto, files || {});
+    return this.assetService.createAsset(
+      userId,
+      dto,
+      files || {},
+      this.extractOrgId(headers),
+    );
   }
 
   @Patch(':id/status')
   @Roles(UserRole.ADMIN)
-  updateStatus(@Param('id') id: string, @Body() dto: UpdateAssetStatusDto) {
-    if (dto.status === 'APPROVED') return this.assetService.approve(id);
+  updateStatus(
+    @Req() req,
+    @Param('id') id: string,
+    @Body() dto: UpdateAssetStatusDto,
+  ) {
+    const actorUserId = req.user?.userId || req.user?.id;
+    if (dto.status === 'APPROVED')
+      return this.assetService.approve(id, actorUserId);
     if (dto.status === 'REJECTED')
-      return this.assetService.reject(id, dto.reason || '');
-    if (dto.status === 'FREEZ') return this.assetService.freeze(id);
+      return this.assetService.reject(id, dto.reason || '', actorUserId);
+    if (dto.status === 'FREEZ')
+      return this.assetService.freeze(id, actorUserId);
     throw new BadRequestException('Invalid status');
   }
 
@@ -63,79 +89,145 @@ export class AssetController {
 
   @Get('partner/assets')
   @Roles(UserRole.PARTNER)
-  getPartnerAssets(@Req() req) {
+  getPartnerAssets(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getAssetsByPartner(userId);
+    return this.assetService.getAssetsByPartner(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/investors')
   @Roles(UserRole.PARTNER)
-  getPartnerInvestors(@Req() req) {
+  getPartnerInvestors(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerInvestors(userId);
+    return this.assetService.getPartnerInvestors(
+      userId,
+      undefined,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/withdrawals')
   @Roles(UserRole.PARTNER)
-  getWithdrawals(@Req() req) {
+  getWithdrawals(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerWithdrawals(userId);
+    return this.assetService.getPartnerWithdrawals(
+      userId,
+      undefined,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/recent-activity')
   @Roles(UserRole.PARTNER)
-  getRecentActivity(@Req() req) {
+  getRecentActivity(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getRecentActivity(userId);
+    return this.assetService.getRecentActivity(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/kpi')
   @Roles(UserRole.PARTNER)
-  getPartnerKPI(@Req() req) {
+  getPartnerKPI(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerKPI(userId);
+    return this.assetService.getPartnerKPI(userId, this.extractOrgId(headers));
   }
 
   @Get('partner/live-funding')
   @Roles(UserRole.PARTNER)
-  getLiveFunding(@Req() req) {
+  getLiveFunding(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerLiveFunding(userId);
+    return this.assetService.getPartnerLiveFunding(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/performance')
   @Roles(UserRole.PARTNER)
-  getPerformance(@Req() req) {
+  getPerformance(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerPerformance(userId);
+    return this.assetService.getPartnerPerformance(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/funding-table')
   @Roles(UserRole.PARTNER)
-  getFundingTable(@Req() req) {
+  getFundingTable(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerFundingTable(userId);
+    return this.assetService.getPartnerFundingTable(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/funding')
   @Roles(UserRole.PARTNER)
-  getPartnerFunding(@Req() req) {
+  getPartnerFunding(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerFunding(userId);
+    return this.assetService.getPartnerFunding(
+      userId,
+      undefined,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/distributions')
   @Roles(UserRole.PARTNER)
-  getPartnerDistributions(@Req() req) {
+  getPartnerDistributions(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerDistributions(userId);
+    return this.assetService.getPartnerDistributions(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   @Get('partner/documents')
   @Roles(UserRole.PARTNER)
-  getPartnerDocuments(@Req() req) {
+  getPartnerDocuments(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
     const userId = req.user.userId || req.user.id;
-    return this.assetService.getPartnerDocuments(userId);
+    return this.assetService.getPartnerDocuments(
+      userId,
+      this.extractOrgId(headers),
+    );
   }
 
   // --- GENERAL PUBLIC ENDPOINT ---
@@ -148,9 +240,18 @@ export class AssetController {
   // --- DYNAMIC PARAMETER ENDPOINT (Must always be last to prevent route capture conflicts) ---
 
   @Get(':id')
-  getAsset(@Req() req, @Param('id') id: string) {
+  getAsset(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Param('id') id: string,
+  ) {
     const userId = req.user?.userId || req.user?.id;
     const isAdmin = req.user?.role === UserRole.ADMIN;
-    return this.assetService.getAssetById(id, userId, isAdmin);
+    return this.assetService.getAssetById(
+      id,
+      userId,
+      isAdmin,
+      this.extractOrgId(headers),
+    );
   }
 }

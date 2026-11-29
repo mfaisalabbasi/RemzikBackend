@@ -7,48 +7,37 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-
 import { InjectRepository } from '@nestjs/typeorm';
 import { InjectQueue } from '@nestjs/bull';
 import { ConfigService } from '@nestjs/config';
 import { LedgerSource } from 'src/ledger/enums/ledger-source.enum';
 import * as TypeORM from 'typeorm';
 import * as Bull from 'bull';
-
 import { ethers } from 'ethers';
 
 import { Investment } from './investment.entity';
-
 import {
   CreateInvestmentDto,
   SettlementMode,
 } from './dto/create-investment.dto';
-
 import { CreateInvestmentIntentDto } from './dto/create-investment-intent.dto';
-
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
+import { OfferingStatus } from '../asset/enums/investment-product.enum';
 import { AssetToken } from 'src/tokenization/entities/asset-token.entity';
-
 import { InvestmentStatus } from './enums/investment-status.enum';
-
 import { OwnershipService } from 'src/ownership/ownership.service';
 import { WalletService } from 'src/wallet/wallet.service';
-
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
-
 import { Ownership } from 'src/ownership/ownership.entity';
-
 import { BlockchainService } from 'src/blockchain/blockchain.service';
-
 import { Distribution } from '../distribution/distribution.entity';
-
 import { DataSource } from 'typeorm';
 
 @Injectable()
 export class InvestmentService {
   private readonly logger = new Logger(InvestmentService.name);
-
   private readonly provider: ethers.JsonRpcProvider;
 
   /**
@@ -56,7 +45,6 @@ export class InvestmentService {
    */
   private readonly vaultInterface = new ethers.Interface([
     'function deposit(address stablecoin,uint256 amount)',
-
     'event StablecoinDeposited(' +
       'address indexed investor,' +
       'bytes32 indexed propertyId,' +
@@ -80,35 +68,84 @@ export class InvestmentService {
   constructor(
     @InjectRepository(Investment)
     private readonly investmentRepo: TypeORM.Repository<Investment>,
-
     @InjectRepository(AssetToken)
     private readonly assetTokenRepo: TypeORM.Repository<AssetToken>,
-
     @InjectRepository(Distribution)
     private readonly distributionRepo: TypeORM.Repository<Distribution>,
-
     @InjectQueue('investment-queue')
     private readonly investmentQueue: Bull.Queue,
-
     private readonly configService: ConfigService,
-
     private readonly notificationOrchestrator: NotificationOrchestrator,
-
     private readonly ownershipService: OwnershipService,
-
     private readonly walletService: WalletService,
-
     private readonly blockchainService: BlockchainService,
-
     private readonly dataSource: DataSource,
   ) {
     const rpcUrl = this.configService.get<string>('BLOCKCHAIN_RPC_URL');
-
     if (!rpcUrl) {
       throw new Error('BLOCKCHAIN_RPC_URL is required.');
     }
-
     this.provider = new ethers.JsonRpcProvider(rpcUrl);
+  }
+
+  private resolveTargetProduct(
+    asset: Asset | null | undefined,
+    expectedTokenAddress?: string | null,
+    productId?: string | null,
+  ): InvestmentProduct | undefined {
+    const products = Array.isArray(asset?.products) ? asset.products : [];
+    if (products.length === 0) return undefined;
+
+    if (productId) {
+      const byId = products.find((p) => p.id === productId);
+      if (!byId) {
+        throw new NotFoundException(
+          'Selected investment product tranche does not belong to this asset.',
+        );
+      }
+      return byId;
+    }
+
+    if (expectedTokenAddress) {
+      const byAddress = products.find(
+        (p) =>
+          p.tokenAddress &&
+          p.tokenAddress.toLowerCase() === expectedTokenAddress.toLowerCase(),
+      );
+      if (byAddress) return byAddress;
+    }
+
+    const withAddresses = [...products]
+      .filter((p) => Boolean(p.tokenAddress || p.treasuryAddress))
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+
+    if (withAddresses.length > 0) return withAddresses[0];
+
+    return [...products].sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    )[0];
+  }
+
+  private async findLockedTrancheToken(
+    manager: TypeORM.EntityManager,
+    assetId: string,
+    productId?: string | null,
+  ): Promise<AssetToken | null> {
+    const qb = manager
+      .getRepository(AssetToken)
+      .createQueryBuilder('token')
+      .setLock('pessimistic_write')
+      .where('token.assetId = :assetId', { assetId });
+
+    if (productId) {
+      qb.andWhere('token.productId = :productId', { productId });
+    }
+
+    return qb.getOne();
   }
 
   // =========================================================
@@ -137,7 +174,6 @@ export class InvestmentService {
       );
     }
 
-    // Generate an internal reference/job ID automatically if it's off-chain
     const transactionId =
       dto.transactionId ||
       `OFFCHAIN-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
@@ -164,21 +200,44 @@ export class InvestmentService {
           throw new BadRequestException('Investor profile not found.');
         }
 
-        const token = await manager
-          .getRepository(AssetToken)
-          .createQueryBuilder('token')
-          .setLock('pessimistic_write')
-          .where('token.assetId = :assetId', {
-            assetId: dto.assetId,
-          })
-          .getOne();
+        const asset = await manager.findOne(Asset, {
+          where: {
+            id: dto.assetId,
+          },
+          relations: ['partner', 'partner.user', 'products'],
+        });
+
+        if (!asset) {
+          throw new NotFoundException('Asset not found.');
+        }
+
+        const targetProduct = this.resolveTargetProduct(
+          asset,
+          undefined,
+          dto.productId,
+        );
+
+        if (
+          targetProduct &&
+          targetProduct.offeringStatus !== OfferingStatus.ACTIVE
+        ) {
+          throw new BadRequestException(
+            'Selected investment tranche is not active for investment.',
+          );
+        }
+
+        const token = await this.findLockedTrancheToken(
+          manager,
+          dto.assetId,
+          targetProduct?.id,
+        );
 
         if (!token) {
-          throw new BadRequestException('Asset is not tokenized.');
+          throw new BadRequestException('Asset or tranche is not tokenized.');
         }
 
         const amount = Number(dto.amount);
-        const sharePrice = Number(token.sharePrice);
+        const sharePrice = Number(targetProduct?.unitPrice || token.sharePrice);
 
         if (!Number.isFinite(amount) || amount <= 0) {
           throw new BadRequestException(
@@ -186,8 +245,19 @@ export class InvestmentService {
           );
         }
 
+        if (
+          targetProduct?.minimumInvestment &&
+          amount < Number(targetProduct.minimumInvestment)
+        ) {
+          throw new BadRequestException(
+            `Minimum investment for this tranche is SAR ${Number(targetProduct.minimumInvestment).toLocaleString()}.`,
+          );
+        }
+
         if (!Number.isFinite(sharePrice) || sharePrice <= 0) {
-          throw new BadRequestException('Asset share price is invalid.');
+          throw new BadRequestException(
+            'Tranche or asset share price is invalid.',
+          );
         }
 
         const shares = this.calculateShares(amount, sharePrice);
@@ -197,37 +267,30 @@ export class InvestmentService {
         }
 
         token.availableShares = Number(token.availableShares) - shares;
-
-        await manager.save(token);
-
-        const asset = await manager.findOne(Asset, {
-          where: {
-            id: dto.assetId,
-          },
-          relations: ['partner', 'partner.user'],
-        });
-
-        if (!asset) {
-          throw new BadRequestException('Asset not found.');
-        }
+        await manager.save(AssetToken, token);
 
         const investment = manager.create(Investment, {
           investor,
           asset: {
             id: dto.assetId,
           } as Asset,
+          ...(targetProduct?.id ? { productId: targetProduct.id } : {}),
           amount,
           units: shares,
           unitPriceAtPurchase: sharePrice,
           status: InvestmentStatus.PENDING,
-        });
+          settlementMode: SettlementMode.OFF_CHAIN,
+          expectedTokenAddress: targetProduct?.tokenAddress || null,
+          expectedVaultAddress: targetProduct?.treasuryAddress || null,
+        } as any);
 
-        const saved = await manager.save(investment);
+        const saved = await manager.save(Investment, investment);
 
         await this.investmentQueue.add(
           'process-investment',
           {
             investmentId: saved.id,
+            productId: targetProduct?.id,
           },
           {
             jobId: transactionId,
@@ -240,21 +303,30 @@ export class InvestmentService {
       },
     );
 
-    // 🛡️ NOTIFICATION: Inform investor that investment request has been created/queued
     try {
       const fullSaved = await this.investmentRepo.findOne({
         where: { id: savedInvestment.id },
-        relations: ['asset', 'investor', 'investor.user'],
+        relations: ['asset', 'asset.products', 'investor', 'investor.user'],
       });
       if (fullSaved?.investor?.user?.id && fullSaved.asset) {
+        const tranche = this.resolveTargetProduct(
+          fullSaved.asset,
+          fullSaved.expectedTokenAddress,
+          dto.productId,
+        );
+        const targetLabel = tranche?.productName
+          ? `${fullSaved.asset.title} (${tranche.productName})`
+          : fullSaved.asset.title;
+
         await this.notificationOrchestrator.buildAndSave(
           fullSaved.investor.user.id,
           'investment.created',
           {
             title: 'Investment Request Processing',
-            message: `Your investment request of SAR ${fullSaved.amount} in "${fullSaved.asset.title}" is queued for processing.`,
+            message: `Your investment request of SAR ${fullSaved.amount} in "${targetLabel}" is queued for processing.`,
             amount: fullSaved.amount,
             asset: fullSaved.asset.title,
+            productId: tranche?.id,
             timestamp: new Date(),
           },
         );
@@ -279,8 +351,9 @@ export class InvestmentService {
           lock: { mode: 'pessimistic_write' },
         });
 
-        if (!investment || investment.status === InvestmentStatus.CONFIRMED)
+        if (!investment || investment.status === InvestmentStatus.CONFIRMED) {
           return null;
+        }
 
         const fullInvestment = await manager.findOne(Investment, {
           where: { id: investmentId },
@@ -288,6 +361,7 @@ export class InvestmentService {
             'asset',
             'asset.partner',
             'asset.partner.user',
+            'asset.products',
             'investor',
             'investor.user',
           ],
@@ -305,23 +379,42 @@ export class InvestmentService {
           manager,
         );
 
-        asset.funded = Number(asset.funded) + Number(fullInvestment.amount);
+        const targetProduct = this.resolveTargetProduct(
+          asset,
+          fullInvestment.expectedTokenAddress,
+          (fullInvestment as any).productId,
+        );
+
         const existingOwnership = await manager.findOne(Ownership, {
-          where: { investorId: fullInvestment.investor.id, assetId: asset.id },
+          where: targetProduct?.id
+            ? {
+                investorId: fullInvestment.investor.id,
+                assetId: asset.id,
+                productId: targetProduct.id,
+              }
+            : { investorId: fullInvestment.investor.id, assetId: asset.id },
         });
-        if (!existingOwnership) asset.investors = (asset.investors || 0) + 1;
-        await manager.save(asset);
+
+        if (targetProduct) {
+          targetProduct.funded =
+            Number(targetProduct.funded || 0) + Number(fullInvestment.amount);
+          if (!existingOwnership) {
+            targetProduct.investors = Number(targetProduct.investors || 0) + 1;
+          }
+          await manager.save(InvestmentProduct, targetProduct);
+        }
 
         await this.ownershipService.addShares(
           fullInvestment.investor,
           asset,
           fullInvestment.units,
           manager,
+          targetProduct?.id ?? (fullInvestment as any).productId ?? null,
         );
 
         fullInvestment.status = InvestmentStatus.CONFIRMED;
         fullInvestment.txHash = txHash;
-        return await manager.save(fullInvestment);
+        return await manager.save(Investment, fullInvestment);
       },
     );
 
@@ -338,7 +431,6 @@ export class InvestmentService {
       });
 
       if (reloaded && reloaded.asset) {
-        // 🛡️ NOTIFICATION 1: Inform Investor of confirmation
         await this.notificationOrchestrator.buildAndSave(
           reloaded.investor.user.id,
           'investment.created',
@@ -351,7 +443,6 @@ export class InvestmentService {
           },
         );
 
-        // 🛡️ NOTIFICATION 2: Inform Asset Partner that capital has been allocated/funded
         if (reloaded.asset?.partner?.user?.id) {
           await this.notificationOrchestrator.buildAndSave(
             reloaded.asset.partner.user.id,
@@ -385,15 +476,10 @@ export class InvestmentService {
     }
 
     const queryRunner = this.dataSource.createQueryRunner();
-
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      // ------------------------------------------------------
-      // INVESTOR
-      // ------------------------------------------------------
-
       const investor = await queryRunner.manager.findOne(InvestorProfile, {
         where: {
           user: {
@@ -413,52 +499,68 @@ export class InvestmentService {
         throw new BadRequestException('Investor wallet is not configured.');
       }
 
-      // ------------------------------------------------------
-      // ASSET
-      // ------------------------------------------------------
+      if (
+        dto.walletAddress &&
+        dto.walletAddress.toLowerCase() !== databaseWallet.toLowerCase()
+      ) {
+        throw new BadRequestException(
+          'Provided wallet address does not match your registered investor wallet.',
+        );
+      }
 
       const asset = await queryRunner.manager.findOne(Asset, {
         where: {
           id: dto.assetId,
         },
+        relations: ['products'],
       });
 
       if (!asset) {
         throw new NotFoundException('Asset not found.');
       }
 
-      if (!asset.treasuryAddress || !ethers.isAddress(asset.treasuryAddress)) {
+      const targetProduct = this.resolveTargetProduct(
+        asset,
+        undefined,
+        dto.productId,
+      );
+
+      if (
+        targetProduct &&
+        targetProduct.offeringStatus !== OfferingStatus.ACTIVE
+      ) {
         throw new BadRequestException(
-          'Asset TreasuryVault is not configured correctly.',
+          'Selected investment tranche is not active for investment.',
         );
       }
 
-      if (!asset.tokenAddress || !ethers.isAddress(asset.tokenAddress)) {
+      const treasuryAddress = targetProduct?.treasuryAddress;
+      const tokenAddress = targetProduct?.tokenAddress;
+
+      if (!treasuryAddress || !ethers.isAddress(treasuryAddress)) {
         throw new BadRequestException(
-          'Asset token address is not configured correctly.',
+          'Tranche TreasuryVault is not configured correctly.',
         );
       }
 
-      // ------------------------------------------------------
-      // ASSET TOKEN
-      // ------------------------------------------------------
+      if (!tokenAddress || !ethers.isAddress(tokenAddress)) {
+        throw new BadRequestException(
+          'Tranche token address is not configured correctly.',
+        );
+      }
 
-      const token = await queryRunner.manager
-        .getRepository(AssetToken)
-        .createQueryBuilder('token')
-        .setLock('pessimistic_write')
-        .where('token.assetId = :assetId', {
-          assetId: dto.assetId,
-        })
-        .getOne();
+      const token = await this.findLockedTrancheToken(
+        queryRunner.manager,
+        dto.assetId,
+        targetProduct?.id,
+      );
 
       if (!token) {
-        throw new BadRequestException('Asset is not tokenized.');
+        throw new BadRequestException('Tranche token record not found.');
       }
 
       const amount = Number(dto.amount);
-
-      const sharePrice = Number(token.sharePrice);
+      const sharePrice = Number(targetProduct?.unitPrice || token.sharePrice);
 
       if (!Number.isFinite(amount) || amount <= 0) {
         throw new BadRequestException(
@@ -466,23 +568,26 @@ export class InvestmentService {
         );
       }
 
-      if (!Number.isFinite(sharePrice) || sharePrice <= 0) {
-        throw new BadRequestException('Asset share price is invalid.');
+      if (
+        targetProduct?.minimumInvestment &&
+        amount < Number(targetProduct.minimumInvestment)
+      ) {
+        throw new BadRequestException(
+          `Minimum investment for this tranche is SAR ${Number(targetProduct.minimumInvestment).toLocaleString()}.`,
+        );
       }
 
-      // ------------------------------------------------------
-      // BUSINESS SHARES
-      // ------------------------------------------------------
+      if (!Number.isFinite(sharePrice) || sharePrice <= 0) {
+        throw new BadRequestException(
+          'Tranche or asset share price is invalid.',
+        );
+      }
 
       const preciseShares = this.calculateShares(amount, sharePrice);
 
       if (preciseShares > Number(token.availableShares)) {
         throw new BadRequestException('Not enough shares available.');
       }
-
-      // ------------------------------------------------------
-      // TOKEN DECIMALS
-      // ------------------------------------------------------
 
       const tokenDecimals = Number((token as any).decimals);
 
@@ -493,10 +598,6 @@ export class InvestmentService {
       ) {
         throw new BadRequestException('Invalid asset token decimals.');
       }
-
-      // ------------------------------------------------------
-      // STABLECOIN
-      // ------------------------------------------------------
 
       const stablecoinAddress =
         (asset as any).stablecoinAddress ||
@@ -511,7 +612,6 @@ export class InvestmentService {
       const configuredDecimals = this.configService.get<string>(
         'STABLECOIN_DECIMALS',
       );
-
       const stablecoinDecimals = Number(configuredDecimals || '6');
 
       if (
@@ -524,19 +624,11 @@ export class InvestmentService {
         );
       }
 
-      /**
-       * DTO permits max 2 decimal places.
-       */
       const stablecoinAmount = ethers.parseUnits(
         amount.toFixed(2),
         stablecoinDecimals,
       );
-
       const expectedTokenAmount = stablecoinAmount;
-
-      // ------------------------------------------------------
-      // EXACT CALLDATA
-      // ------------------------------------------------------
 
       const encodedData = this.vaultInterface.encodeFunctionData('deposit', [
         stablecoinAddress,
@@ -545,51 +637,28 @@ export class InvestmentService {
 
       const chainId = this.getBlockchainChainId();
 
-      // ------------------------------------------------------
-      // RESERVE SHARES
-      // ------------------------------------------------------
-
       token.availableShares = Number(token.availableShares) - preciseShares;
-
-      await queryRunner.manager.save(token);
-
-      // ------------------------------------------------------
-      // CREATE SNAPSHOTTED INVESTMENT
-      // ------------------------------------------------------
+      await queryRunner.manager.save(AssetToken, token);
 
       const investment = queryRunner.manager.create(Investment, {
         investor,
-
         asset: {
           id: dto.assetId,
         } as Asset,
-
+        ...(targetProduct?.id ? { productId: targetProduct.id } : {}),
         amount,
-
         units: preciseShares,
-
         unitPriceAtPurchase: sharePrice,
-
         status: InvestmentStatus.PENDING,
-
         settlementMode: dto.settlementMode,
-
         walletAddress: databaseWallet,
-
         expectedWalletAddress: databaseWallet,
-
         expectedChainId: String(chainId),
-
-        expectedVaultAddress: asset.treasuryAddress,
-
+        expectedVaultAddress: treasuryAddress,
         expectedCalldata: encodedData,
-
         expectedStablecoinAddress: stablecoinAddress,
-
         expectedStablecoinAmount: stablecoinAmount.toString(),
-
-        expectedTokenAddress: asset.tokenAddress,
-
+        expectedTokenAddress: tokenAddress,
         expectedTokenAmount: expectedTokenAmount.toString(),
       } as any);
 
@@ -600,16 +669,20 @@ export class InvestmentService {
 
       await queryRunner.commitTransaction();
 
-      // 🛡️ NOTIFICATION: Inform investor that on-chain investment intent is ready for signing/approval
       try {
+        const targetLabel = targetProduct?.productName
+          ? `${asset.title} (${targetProduct.productName})`
+          : asset.title;
+
         await this.notificationOrchestrator.buildAndSave(
           investor.user.id,
           'investment.intent_created',
           {
             title: 'On-Chain Investment Intent Ready',
-            message: `Please sign your on-chain transaction of SAR ${amount} for "${asset.title}".`,
+            message: `Please sign your on-chain transaction of SAR ${amount} for "${targetLabel}".`,
             amount,
             asset: asset.title,
+            productId: targetProduct?.id,
             timestamp: new Date(),
           },
         );
@@ -617,61 +690,44 @@ export class InvestmentService {
         this.logger.error(`Failed to dispatch intent notification: ${err}`);
       }
 
-      // ------------------------------------------------------
-      // RETURN SIGNING PAYLOAD
-      // ------------------------------------------------------
-
       const erc20Interface = new ethers.Interface([
         'function approve(address spender, uint256 amount) returns (bool)',
       ]);
 
       const approvalData = erc20Interface.encodeFunctionData('approve', [
-        asset.treasuryAddress,
+        treasuryAddress,
         stablecoinAmount,
       ]);
 
       return {
         success: true,
-
         investmentId: savedInvestment.id,
-
+        productId: targetProduct?.id || null,
         status: InvestmentStatus.PENDING,
-
         approvalPayload: {
           to: stablecoinAddress,
           data: approvalData,
           value: '0x0',
           chainId,
         },
-
         txPayload: {
-          to: asset.treasuryAddress,
-
+          to: treasuryAddress,
           data: encodedData,
-
           value: '0x0',
-
           chainId,
         },
-
         expectedWalletAddress: databaseWallet,
-
         expectedStablecoinAddress: stablecoinAddress,
-
         expectedStablecoinAmount: stablecoinAmount.toString(),
-
         expectedTokenAmount: expectedTokenAmount.toString(),
-
         expiresAt: null,
       };
     } catch (error: any) {
       await queryRunner.rollbackTransaction();
-
       this.logger.error(
         `Failed to create investment intent: ${error?.message}`,
         error?.stack,
       );
-
       throw error;
     } finally {
       await queryRunner.release();
@@ -704,19 +760,11 @@ export class InvestmentService {
       throw new NotFoundException('Investment intent not found.');
     }
 
-    // ------------------------------------------------------
-    // OWNERSHIP
-    // ------------------------------------------------------
-
     if (investment.investor?.user?.id !== userId) {
       throw new ForbiddenException(
         'You are not authorized to submit a transaction for this investment.',
       );
     }
-
-    // ------------------------------------------------------
-    // ALREADY CONFIRMED
-    // ------------------------------------------------------
 
     if (investment.status === InvestmentStatus.CONFIRMED) {
       if (investment.txHash?.toLowerCase() === normalizedHash) {
@@ -733,17 +781,9 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // ALREADY FAILED
-    // ------------------------------------------------------
-
     if (investment.status === InvestmentStatus.FAILED) {
       throw new ConflictException('This investment has already failed.');
     }
-
-    // ------------------------------------------------------
-    // CHECK WHETHER HASH BELONGS TO ANOTHER INVESTMENT
-    // ------------------------------------------------------
 
     const existing = await this.investmentRepo.findOne({
       where: {
@@ -756,10 +796,6 @@ export class InvestmentService {
         'This blockchain transaction is already associated with another investment.',
       );
     }
-
-    // ------------------------------------------------------
-    // BIND TX HASH
-    // ------------------------------------------------------
 
     await this.investmentRepo.manager.transaction(async (manager) => {
       const locked = await manager.findOne(Investment, {
@@ -783,9 +819,6 @@ export class InvestmentService {
         throw new ConflictException('This investment has already failed.');
       }
 
-      /**
-       * Never replace a transaction hash silently.
-       */
       if (locked.txHash && locked.txHash.toLowerCase() !== normalizedHash) {
         throw new ConflictException(
           'A different blockchain transaction is already processing for this investment.',
@@ -793,15 +826,10 @@ export class InvestmentService {
       }
 
       locked.txHash = normalizedHash;
-
       locked.status = InvestmentStatus.PROCESSING;
 
       await manager.save(Investment, locked);
     });
-
-    // ------------------------------------------------------
-    // QUEUE BLOCKCHAIN VERIFICATION
-    // ------------------------------------------------------
 
     await this.investmentQueue.add(
       'verify-onchain-investment',
@@ -811,29 +839,21 @@ export class InvestmentService {
       },
       {
         jobId: `onchain-${investmentId}-${normalizedHash}`,
-
         attempts: 30,
-
         backoff: {
           type: 'fixed',
           delay: 5000,
         },
-
         removeOnComplete: true,
-
         removeOnFail: false,
       },
     );
 
     return {
       success: true,
-
       investmentId,
-
       status: InvestmentStatus.PROCESSING,
-
       txHash: normalizedHash,
-
       message:
         'Transaction submitted. Remzik is verifying the blockchain transaction.',
     };
@@ -848,16 +868,12 @@ export class InvestmentService {
       where: {
         id: investmentId,
       },
-      relations: ['asset', 'investor', 'investor.user'],
+      relations: ['asset', 'asset.products', 'investor', 'investor.user'],
     });
 
     if (!investment) {
       throw new NotFoundException('Investment not found.');
     }
-
-    // ------------------------------------------------------
-    // IDEMPOTENCY
-    // ------------------------------------------------------
 
     if (investment.status === InvestmentStatus.CONFIRMED) {
       return {
@@ -885,24 +901,20 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // EXPECTED SNAPSHOT
-    // ------------------------------------------------------
-
     const expectedWallet = investment.expectedWalletAddress;
-
     const expectedVault = investment.expectedVaultAddress;
-
     const expectedCalldata = investment.expectedCalldata;
-
     const expectedStablecoin = investment.expectedStablecoinAddress;
-
     const expectedStablecoinAmount = investment.expectedStablecoinAmount;
-
     const expectedTokenAmount = investment.expectedTokenAmount;
 
+    const fallbackProduct = this.resolveTargetProduct(
+      investment.asset,
+      investment.expectedTokenAddress,
+      (investment as any).productId,
+    );
     const expectedTokenAddress =
-      investment.expectedTokenAddress || investment.asset?.tokenAddress;
+      investment.expectedTokenAddress || fallbackProduct?.tokenAddress;
 
     if (!expectedWallet || !ethers.isAddress(expectedWallet)) {
       return this.failVerification(
@@ -959,12 +971,7 @@ export class InvestmentService {
       throw new Error('TRANSACTION_NOT_PROPAGATED');
     }
 
-    // ------------------------------------------------------
-    // CHAIN ID
-    // ------------------------------------------------------
-
     const expectedChainId = BigInt(String(investment.expectedChainId));
-
     const network = await this.provider.getNetwork();
 
     if (network.chainId !== expectedChainId) {
@@ -972,10 +979,6 @@ export class InvestmentService {
         'Blockchain RPC is connected to the wrong network.',
       );
     }
-
-    // ------------------------------------------------------
-    // SENDER & DESTINATION & CALLDATA CHECKS
-    // ------------------------------------------------------
 
     if (!tx.from || tx.from.toLowerCase() !== expectedWallet.toLowerCase()) {
       return this.failVerification(
@@ -1005,10 +1008,6 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // DECODE
-    // ------------------------------------------------------
-
     let decoded: ethers.TransactionDescription | null = null;
 
     try {
@@ -1031,7 +1030,6 @@ export class InvestmentService {
     }
 
     const decodedStablecoin = String(decoded.args[0]);
-
     const decodedAmount = BigInt(decoded.args[1].toString());
 
     if (decodedStablecoin.toLowerCase() !== expectedStablecoin.toLowerCase()) {
@@ -1047,10 +1045,6 @@ export class InvestmentService {
         'Stablecoin amount does not match the investment intent.',
       );
     }
-
-    // ------------------------------------------------------
-    // RECEIPT & CONFIRMATIONS
-    // ------------------------------------------------------
 
     const receipt = await this.provider.getTransactionReceipt(txHash);
 
@@ -1068,33 +1062,21 @@ export class InvestmentService {
     const requiredConfirmations = Number(
       this.configService.get<string>('BLOCKCHAIN_CONFIRMATIONS') || '1',
     );
-
     const currentBlock = await this.provider.getBlockNumber();
-
     const confirmations = currentBlock - receipt.blockNumber + 1;
 
     if (confirmations < requiredConfirmations) {
       return {
         success: true,
-
         investmentId,
-
         status: InvestmentStatus.PROCESSING,
-
         txHash,
-
         confirmations,
-
         requiredConfirmations,
-
         message:
           'Transaction mined but waiting for required blockchain confirmations.',
       };
     }
-
-    // ------------------------------------------------------
-    // VERIFY VAULT EVENT
-    // ------------------------------------------------------
 
     const vaultEvent = this.findStablecoinDepositedEvent(
       receipt,
@@ -1109,9 +1091,7 @@ export class InvestmentService {
     }
 
     const eventInvestor = String(vaultEvent.args[0]);
-
     const eventStablecoin = String(vaultEvent.args[2]);
-
     const eventAmount = BigInt(vaultEvent.args[3].toString());
 
     if (eventInvestor.toLowerCase() !== expectedWallet.toLowerCase()) {
@@ -1135,10 +1115,6 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // VERIFY ACTUAL STABLECOIN TRANSFER
-    // ------------------------------------------------------
-
     const stablecoinTransfer = this.findERC20Transfer(
       receipt,
       expectedStablecoin,
@@ -1160,10 +1136,6 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // VERIFY ASSET TOKEN TRANSFER (WITH SAFE TOLERANCE)
-    // ------------------------------------------------------
-
     const tokenTransfer = this.findERC20Transfer(
       receipt,
       expectedTokenAddress,
@@ -1184,7 +1156,6 @@ export class InvestmentService {
         ? tokenTransfer.amount - expectedTokenBigInt
         : expectedTokenBigInt - tokenTransfer.amount;
 
-    // Allow up to 1000 wei tolerance for on-chain division rounding adjustments
     const maxAllowedDifference = 1000n;
 
     if (tokenDiff > maxAllowedDifference) {
@@ -1198,20 +1169,12 @@ export class InvestmentService {
       );
     }
 
-    // ------------------------------------------------------
-    // FINALIZE DATABASE
-    // ------------------------------------------------------
-
     await this.finalizeVerifiedInvestment(
       investmentId,
       txHash,
       receipt.blockNumber,
       receipt.blockHash,
     );
-
-    // ------------------------------------------------------
-    // NOTIFICATION (Investor & Partner)
-    // ------------------------------------------------------
 
     const reloaded = await this.investmentRepo.findOne({
       where: {
@@ -1227,24 +1190,18 @@ export class InvestmentService {
     });
 
     if (reloaded?.investor?.user?.id && reloaded.asset) {
-      // 1. Investor notification
       await this.notificationOrchestrator.buildAndSave(
         reloaded.investor.user.id,
         'investment.created',
         {
           title: 'On-Chain Investment Confirmed!',
-
           message: `Your on-chain investment of SAR ${reloaded.amount} in "${reloaded.asset.title}" is confirmed.`,
-
           amount: reloaded.amount,
-
           asset: reloaded.asset.title,
-
           timestamp: new Date(),
         },
       );
 
-      // 2. Partner notification
       if (reloaded.asset?.partner?.user?.id) {
         await this.notificationOrchestrator.buildAndSave(
           reloaded.asset.partner.user.id,
@@ -1262,11 +1219,8 @@ export class InvestmentService {
 
     return {
       success: true,
-
       investmentId,
-
       status: InvestmentStatus.CONFIRMED,
-
       txHash,
     };
   }
@@ -1282,7 +1236,6 @@ export class InvestmentService {
     blockHash: string | null,
   ) {
     await this.dataSource.transaction(async (manager) => {
-      // 1. Fetch and lock ONLY the investment entity first (no relations to prevent outer-join lock error)
       const investment = await manager.findOne(Investment, {
         where: {
           id: investmentId,
@@ -1304,10 +1257,9 @@ export class InvestmentService {
         throw new ConflictException('Cannot finalize a failed investment.');
       }
 
-      // 2. Fetch required relations safely inside the transaction after locking the main row
       const fullInvestment = await manager.findOne(Investment, {
         where: { id: investmentId },
-        relations: ['asset', 'investor', 'investor.user'],
+        relations: ['asset', 'asset.products', 'investor', 'investor.user'],
       });
 
       if (
@@ -1318,15 +1270,11 @@ export class InvestmentService {
         throw new NotFoundException('Investment relations are missing.');
       }
 
-      /**
-       * Lock the asset too.
-       * This serializes: funded, investor count, ownership creation
-       */
+      // Lock ONLY the Asset row (no `relations` so PostgreSQL does not emit `FOR UPDATE` over a LEFT JOIN)
       const asset = await manager.findOne(Asset, {
         where: {
           id: fullInvestment.asset.id,
         },
-
         lock: {
           mode: 'pessimistic_write',
         },
@@ -1336,56 +1284,48 @@ export class InvestmentService {
         throw new NotFoundException('Investment asset not found.');
       }
 
-      // ----------------------------------------------------
-      // UNIQUE INVESTOR COUNT
-      // ----------------------------------------------------
+      asset.products = fullInvestment.asset.products || [];
+
+      const targetProduct = this.resolveTargetProduct(
+        asset,
+        fullInvestment.expectedTokenAddress,
+        (fullInvestment as any).productId,
+      );
 
       const existingOwnership = await manager.findOne(Ownership, {
-        where: {
-          investorId: fullInvestment.investor.id,
-
-          assetId: asset.id,
-        },
+        where: targetProduct?.id
+          ? {
+              investorId: fullInvestment.investor.id,
+              assetId: asset.id,
+              productId: targetProduct.id,
+            }
+          : {
+              investorId: fullInvestment.investor.id,
+              assetId: asset.id,
+            },
       });
 
-      // ----------------------------------------------------
-      // FUNDING
-      // ----------------------------------------------------
-
-      asset.funded = Number(asset.funded || 0) + Number(fullInvestment.amount);
-
-      if (!existingOwnership) {
-        asset.investors = Number(asset.investors || 0) + 1;
+      if (targetProduct) {
+        targetProduct.funded =
+          Number(targetProduct.funded || 0) + Number(fullInvestment.amount);
+        if (!existingOwnership) {
+          targetProduct.investors = Number(targetProduct.investors || 0) + 1;
+        }
+        await manager.save(InvestmentProduct, targetProduct);
       }
-
-      await manager.save(Asset, asset);
-
-      // ----------------------------------------------------
-      // OWNERSHIP
-      // ----------------------------------------------------
 
       await this.ownershipService.addShares(
         fullInvestment.investor,
         asset,
         Number(fullInvestment.units),
         manager,
+        targetProduct?.id ?? (fullInvestment as any).productId ?? null,
       );
 
-      // ----------------------------------------------------
-      // FINAL STATE
-      // ----------------------------------------------------
-
       investment.status = InvestmentStatus.CONFIRMED;
-
       investment.txHash = txHash;
-
-      /**
-       * These fields should exist on Investment.
-       */
       (investment as any).blockNumber = blockNumber;
-
       (investment as any).blockHash = blockHash;
-
       (investment as any).confirmedAt = new Date();
 
       await manager.save(Investment, investment);
@@ -1401,11 +1341,8 @@ export class InvestmentService {
 
     return {
       success: false,
-
       investmentId,
-
       status: InvestmentStatus.FAILED,
-
       reason,
     };
   }
@@ -1418,7 +1355,6 @@ export class InvestmentService {
     let assetTitle: string | null = null;
 
     await this.investmentRepo.manager.transaction(async (manager) => {
-      // 1. Fetch ONLY the investment with lock (NO relations to avoid Postgres join error)
       const investment = await manager.findOne(Investment, {
         where: {
           id: investmentId,
@@ -1440,7 +1376,6 @@ export class InvestmentService {
         return;
       }
 
-      // 2. Fetch relations separately in a non-locked query if needed
       const fullInvestment = await manager.findOne(Investment, {
         where: { id: investmentId },
         relations: ['asset', 'investor', 'investor.user'],
@@ -1451,19 +1386,12 @@ export class InvestmentService {
         assetTitle = fullInvestment.asset?.title || 'Property Asset';
       }
 
-      // ----------------------------------------------------
-      // RELEASE RESERVED SHARES
-      // ----------------------------------------------------
-
       if (fullInvestment?.asset?.id) {
-        const token = await manager
-          .getRepository(AssetToken)
-          .createQueryBuilder('token')
-          .setLock('pessimistic_write')
-          .where('token.assetId = :assetId', {
-            assetId: fullInvestment.asset.id,
-          })
-          .getOne();
+        const token = await this.findLockedTrancheToken(
+          manager,
+          fullInvestment.asset.id,
+          (investment as any).productId,
+        );
 
         if (token) {
           token.availableShares =
@@ -1482,7 +1410,6 @@ export class InvestmentService {
       this.logger.warn(`Investment ${investmentId} failed: ${reason}`);
     });
 
-    // 🛡️ NOTIFICATION: Inform investor about investment failure / reversion
     if (investorUserId) {
       try {
         await this.notificationOrchestrator.buildAndSave(
@@ -1516,10 +1443,6 @@ export class InvestmentService {
       throw new NotFoundException(`Investment with ID ${id} not found`);
     }
 
-    /**
-     * CRITICAL:
-     * Admin must NEVER confirm an ON_CHAIN investment manually.
-     */
     if ((investment as any).expectedCalldata) {
       throw new BadRequestException(
         'On-chain investments cannot be manually confirmed by an administrator.',
@@ -1550,34 +1473,63 @@ export class InvestmentService {
           },
         },
       },
-
-      relations: ['asset', 'investor', 'investor.user'],
-
+      relations: ['asset', 'asset.products', 'investor', 'investor.user'],
       order: {
         createdAt: 'DESC',
       },
     });
 
     return Promise.all(
-      investments.map(async (inv) => {
-        const activeDist =
+      investments.map(async (inv: any) => {
+        const products: any[] = Array.isArray(inv.asset?.products)
+          ? inv.asset.products
+          : [];
+
+        const matchedProduct =
+          inv.product ||
+          (inv.productId
+            ? products.find((p) => String(p.id) === String(inv.productId))
+            : null) ||
+          (inv.expectedTokenAddress
+            ? products.find(
+                (p) =>
+                  p.tokenAddress &&
+                  String(p.tokenAddress).toLowerCase() ===
+                    String(inv.expectedTokenAddress).toLowerCase(),
+              )
+            : null) ||
+          null;
+
+        const assetDists =
           inv.asset?.id && inv.investor?.id
-            ? await this.distributionRepo.findOne({
+            ? await this.distributionRepo.find({
                 where: {
                   asset: {
                     id: inv.asset.id,
                   },
-
                   investor: {
                     id: inv.investor.id,
                   },
                 },
-
                 order: {
                   createdAt: 'DESC',
                 },
               })
-            : null;
+            : [];
+
+        const activeDist =
+          assetDists.find((d: any) => {
+            if (matchedProduct?.id && d.productId) {
+              return String(d.productId) === String(matchedProduct.id);
+            }
+            if (inv.expectedTokenAddress && d.tokenAddress) {
+              return (
+                String(d.tokenAddress).toLowerCase() ===
+                String(inv.expectedTokenAddress).toLowerCase()
+              );
+            }
+            return false;
+          }) || null;
 
         let merkleProof: any[] = [];
 
@@ -1591,36 +1543,32 @@ export class InvestmentService {
           }
         }
 
+        const trancheName = matchedProduct?.productName || null;
+
         return {
           ...inv,
-
+          productId: matchedProduct?.id ?? inv.productId ?? null,
+          productName: trancheName,
+          trancheName,
           assetTitle: inv.asset?.title,
-
           amountInvested: inv.amount,
-
-          roi: (inv.asset as any)?.targetRoi || 12.5,
-
+          roi:
+            matchedProduct?.expectedYield ??
+            (inv.asset as any)?.targetRoi ??
+            12.5,
           image: (inv.asset as any)?.imageUrl,
-
           distributionMode:
             activeDist?.distributionMode ||
             (inv.investor as any)?.distributionMode ||
             'ON_CHAIN',
-
           batchId: activeDist?.batchId || null,
-
           status: inv.status,
-
           merkleProof,
-
           distribution: activeDist
             ? {
                 batchId: activeDist.batchId || null,
-
                 distributionMode: activeDist.distributionMode || 'ON_CHAIN',
-
                 merkleProof,
-
                 status: activeDist.status,
               }
             : undefined,
@@ -1642,7 +1590,6 @@ export class InvestmentService {
           },
         },
       },
-
       relations: ['investor', 'asset'],
     });
   }
@@ -1656,7 +1603,6 @@ export class InvestmentService {
       where: {
         id,
       },
-
       relations: ['investor', 'investor.user'],
     });
 
@@ -1672,15 +1618,10 @@ export class InvestmentService {
 
     return {
       id: investment.id,
-
       status: investment.status,
-
       txHash: investment.txHash || null,
-
       failureReason: (investment as any).failureReason || null,
-
       blockNumber: (investment as any).blockNumber || null,
-
       confirmedAt: (investment as any).confirmedAt || null,
     };
   }
@@ -1731,27 +1672,32 @@ export class InvestmentService {
   // =========================================================
   // LEGACY SERVER-SIDE BLOCKCHAIN FLOW
   // =========================================================
-  //
-  // KEEP ONLY FOR OLD INTERNAL/OFF-CHAIN WORKFLOWS.
-  //
-  // NEVER call this from investor ON_CHAIN flow.
-  // =========================================================
 
   async executeBlockchainTransfer(investmentId: string): Promise<string> {
     const investment = await this.investmentRepo.findOne({
       where: {
         id: investmentId,
       },
-      relations: ['asset', 'investor', 'investor.user'],
+      relations: ['asset', 'asset.products', 'investor', 'investor.user'],
     });
 
     if (!investment) {
       throw new NotFoundException('Investment record not found');
     }
 
+    const targetProduct = this.resolveTargetProduct(
+      investment.asset,
+      investment.expectedTokenAddress,
+      (investment as any).productId,
+    );
+    const tokenAddress =
+      investment.expectedTokenAddress || targetProduct?.tokenAddress;
+    const treasuryAddress =
+      investment.expectedVaultAddress || targetProduct?.treasuryAddress;
+
     if (
-      !investment.asset?.tokenAddress ||
-      !investment.asset?.treasuryAddress ||
+      !tokenAddress ||
+      !treasuryAddress ||
       !investment.investor?.user?.walletAddress
     ) {
       throw new InternalServerErrorException(
@@ -1759,15 +1705,18 @@ export class InvestmentService {
       );
     }
 
-    const assetToken = await this.assetTokenRepo.findOne({
-      where: {
-        asset: {
-          id: investment.asset.id,
-        },
-      },
-    });
+    const tokenQb = this.assetTokenRepo
+      .createQueryBuilder('token')
+      .where('token.assetId = :assetId', { assetId: investment.asset.id });
 
-    // 🛡 Fallback to standard 18 decimals if missing or unconfigured
+    if (targetProduct?.id) {
+      tokenQb.andWhere('token.productId = :productId', {
+        productId: targetProduct.id,
+      });
+    }
+
+    const assetToken = await tokenQb.getOne();
+
     const rawDecimals = Number((assetToken as any)?.decimals);
     const decimals = Number.isInteger(rawDecimals) ? rawDecimals : 18;
 
@@ -1778,8 +1727,8 @@ export class InvestmentService {
     }
 
     const receipt: any = await this.blockchainService.transferFromTreasuryVault(
-      investment.asset.tokenAddress,
-      investment.asset.treasuryAddress,
+      tokenAddress,
+      treasuryAddress,
       investment.investor.user.walletAddress,
       investment.units.toString(),
       decimals,
@@ -1801,13 +1750,13 @@ export class InvestmentService {
 
     return txHash;
   }
+
   // =========================================================
   // HELPERS
   // =========================================================
 
   private calculateShares(amount: number, sharePrice: number): number {
     const raw = amount / sharePrice;
-
     const shares = Math.round(raw * 10000) / 10000;
 
     if (!Number.isFinite(shares) || shares <= 0) {
@@ -1819,7 +1768,6 @@ export class InvestmentService {
 
   private getBlockchainChainId(): number {
     const configured = this.configService.get<string>('BLOCKCHAIN_CHAIN_ID');
-
     const chainId = Number(configured || '31337');
 
     if (!Number.isInteger(chainId) || chainId <= 0) {
@@ -1891,9 +1839,7 @@ export class InvestmentService {
         }
 
         const from = String(parsed.args[0]);
-
         const to = String(parsed.args[1]);
-
         const amount = BigInt(parsed.args[2].toString());
 
         if (
@@ -1910,9 +1856,6 @@ export class InvestmentService {
       }
     }
 
-    /**
-     * Multiple matching transfers make the transaction ambiguous.
-     */
     if (matches.length !== 1) {
       return null;
     }

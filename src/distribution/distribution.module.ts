@@ -7,6 +7,7 @@ import { Ownership } from '../ownership/ownership.entity';
 import { Investment } from 'src/investment/investment.entity';
 import { AssetIncome } from 'src/asset/asset-income.entity';
 import { WalletModule } from 'src/wallet/wallet.module';
+import { OrganizationModule } from 'src/organization/organization.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { WalletModule } from 'src/wallet/wallet.module';
       AssetIncome,
     ]),
     WalletModule,
+    OrganizationModule,
   ],
   controllers: [DistributionController],
   providers: [DistributionService],

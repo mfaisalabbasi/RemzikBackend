@@ -2,30 +2,38 @@ import {
   Entity,
   PrimaryGeneratedColumn,
   Column,
-  OneToOne,
+  ManyToOne,
   JoinColumn,
   CreateDateColumn,
   UpdateDateColumn,
 } from 'typeorm';
 import { Asset } from '../../asset/asset.entity';
+import { InvestmentProduct } from '../../asset/investment-product.entity';
 
 @Entity('asset_tokens')
 export class AssetToken {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
   /**
-   * Which asset is tokenized
+   * Underlying physical property (ManyToOne so multiple tranches per asset can be tokenized)
    */
-  @OneToOne(() => Asset, (asset) => asset.token)
+  @ManyToOne(() => Asset, { nullable: false, onDelete: 'CASCADE' })
   @JoinColumn()
-  asset: Asset;
+  asset!: Asset;
+
+  /**
+   * Specific investment product / tranche being tokenized
+   */
+  @ManyToOne(() => InvestmentProduct, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn()
+  product?: InvestmentProduct | null;
 
   /**
    * ✅ PRECISION UPDATE: Total number of shares
    */
   @Column({ type: 'decimal', precision: 20, scale: 4, default: 0 })
-  totalShares: number;
+  totalShares!: number;
 
   /**
    * Price of one share (Currency: Scale 2)
@@ -38,23 +46,23 @@ export class AssetToken {
       from: (v: string) => parseFloat(v),
     },
   })
-  sharePrice: number;
+  sharePrice!: number;
 
   /**
    * ✅ PRECISION UPDATE: Shares still available
    */
   @Column({ type: 'decimal', precision: 20, scale: 4, default: 0 })
-  availableShares: number;
+  availableShares!: number;
 
   /**
    * ✅ TOKEN DECIMALS: Number of decimals the token uses (e.g., 18 or 6)
    */
   @Column({ type: 'int', default: 18 })
-  decimals: number;
+  decimals!: number;
 
   @CreateDateColumn()
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn()
-  updatedAt: Date;
+  updatedAt!: Date;
 }

@@ -1,18 +1,23 @@
+// create-investment-intent.dto.ts
 import {
   IsEnum,
   IsEthereumAddress,
   IsNotEmpty,
   IsNumber,
+  IsOptional,
   IsUUID,
   Min,
 } from 'class-validator';
-
 import { SettlementMode } from './create-investment.dto';
 
 export class CreateInvestmentIntentDto {
   @IsUUID()
   @IsNotEmpty()
   assetId!: string;
+
+  @IsOptional()
+  @IsUUID()
+  productId?: string;
 
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(1)
@@ -21,13 +26,6 @@ export class CreateInvestmentIntentDto {
   @IsEnum(SettlementMode)
   settlementMode!: SettlementMode;
 
-  /**
-   * Wallet currently selected by Privy.
-   *
-   * Backend does NOT trust this address.
-   * It compares it with the authenticated user's
-   * walletAddress stored in PostgreSQL.
-   */
   @IsEthereumAddress()
   @IsNotEmpty()
   walletAddress!: string;

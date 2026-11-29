@@ -1,5 +1,4 @@
 import {
-  IsNotEmpty,
   IsNumber,
   IsPositive,
   IsUUID,
@@ -11,6 +10,10 @@ import {
 export class CreateListingDto {
   @IsUUID()
   assetId: string;
+
+  @IsOptional()
+  @IsUUID()
+  productId?: string;
 
   @IsNumber()
   @IsPositive()

@@ -1,4 +1,3 @@
-// src/user/user.service.ts
 import {
   Injectable,
   UnauthorizedException,
@@ -92,15 +91,14 @@ export class UserService {
         async (manager: EntityManager) => {
           const user = manager.create(User, {
             email,
-            name: dto.name,
-            phone: phone,
+            name: dto.name.trim(),
+            phone,
             password: hashedPassword,
             role: (dto.role as UserRole) ?? UserRole.INVESTOR,
           });
           const savedUser = await manager.save(user);
           savedUserId = savedUser.id;
 
-          // 🛡️ Automatically provision local wallet upon registration for partners & investors
           await this.walletService.getOrCreateWallet(savedUser.id, manager);
 
           if (savedUser.role === UserRole.PARTNER) {
@@ -180,12 +178,16 @@ export class UserService {
   }
 
   async validateUser(email: string, password: string): Promise<User> {
+    const normalizedEmail = email.trim().toLowerCase();
     const user = await this.userRepo.findOne({
-      where: { email },
+      where: { email: normalizedEmail },
       relations: ['kyc'],
     });
 
     if (!user) throw new UnauthorizedException('Invalid credentials');
+    if (user.isActive === false) {
+      throw new UnauthorizedException('Account is deactivated.');
+    }
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) throw new UnauthorizedException('Invalid credentials');
 
@@ -194,8 +196,18 @@ export class UserService {
 
   async register(dto: CreateUserDto, res: Response): Promise<any> {
     const email = dto.email.trim().toLowerCase();
-    const existing = await this.userRepo.findOne({ where: { email } });
-    if (existing) throw new BadRequestException('Email already exists');
+    const phone = dto.phone.trim();
+
+    if (dto.role === UserRole.ADMIN) {
+      throw new BadRequestException('Unauthorized role selection.');
+    }
+
+    const existing = await this.userRepo.findOne({
+      where: [{ email }, { phone }],
+    });
+    if (existing) {
+      throw new BadRequestException('Email or Phone number already exists');
+    }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
 
@@ -203,12 +215,25 @@ export class UserService {
       const user = manager.create(User, {
         ...dto,
         email,
+        name: dto.name.trim(),
+        phone,
         password: hashedPassword,
+        role: (dto.role as UserRole) ?? UserRole.INVESTOR,
       });
       const saved = await manager.save(user);
 
-      // 🛡️ Automatically provision local wallet on standard registration too
       await this.walletService.getOrCreateWallet(saved.id, manager);
+
+      if (saved.role === UserRole.PARTNER) {
+        await this.partnerService.createProfile(
+          saved.id,
+          { companyName: 'Remzik Partner' },
+          manager,
+        );
+      } else if (saved.role === UserRole.INVESTOR) {
+        await this.investorService.createProfile(saved.id, manager);
+      }
+
       return saved;
     });
 
@@ -364,11 +389,10 @@ export class UserService {
     const hashedToken = createHash('sha256').update(resetToken).digest('hex');
 
     user.resetPasswordToken = hashedToken;
-    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 mins
+    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
 
     await this.userRepo.save(user);
 
-    // 1. In-App Notification
     try {
       await this.notificationOrchestrator.buildAndSave(
         user.id,
@@ -384,7 +408,6 @@ export class UserService {
       this.logger.error(`Failed to send reset code notification: ${err}`);
     }
 
-    // 2. Dispatch Email to User Gmail Inbox via Nodemailer
     if (process.env.SMTP_USER && process.env.SMTP_PASS) {
       try {
         const transporter = nodemailer.createTransport({

@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
-import { GovernanceProposal } from '../../../governance/governance.entity'; // Adjust relative path as needed
-import { Asset } from '../../../asset/asset.entity';
+import { GovernanceProposal } from '../../../governance/governance.entity';
+import { InvestmentProduct } from '../../../asset/investment-product.entity';
 import { User } from '../../../user/user.entity';
 
 @Injectable()
@@ -25,17 +25,19 @@ export class GovernanceHandler {
     const numericProposalId = Number(proposalId);
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
-      // 1. Resolve Asset by governance address or token address
-      const asset = await manager.findOne(Asset, {
+      // 1. Resolve InvestmentProduct & underlying Asset by governance or token address
+      const product = await manager.findOne(InvestmentProduct, {
         where: [
           { governanceAddress: assetAddress },
           { tokenAddress: assetAddress },
         ],
+        relations: ['asset'],
       });
 
-      if (!asset) {
+      const asset = product?.asset;
+      if (!product || !asset) {
         this.logger.error(
-          `❌ [GovernanceIndexer] Asset not found for contract address: ${assetAddress}`,
+          `❌ [GovernanceIndexer] Product/Asset not found for contract address: ${assetAddress}`,
         );
         return;
       }
@@ -63,7 +65,7 @@ export class GovernanceHandler {
       await manager.save(newProposal);
 
       this.logger.log(
-        `✅ [GovernanceIndexer] Successfully indexed Proposal #${numericProposalId} for Asset ${asset.id}`,
+        `✅ [GovernanceIndexer] Successfully indexed Proposal #${numericProposalId} for Asset ${asset.id} (Product ${product.id})`,
       );
     });
   }

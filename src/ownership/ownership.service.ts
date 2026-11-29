@@ -1,9 +1,10 @@
 import { Injectable, BadRequestException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { EntityManager, Repository, IsNull } from 'typeorm';
 import { Ownership } from './ownership.entity';
 import { InvestorProfile } from '../investor/investor.entity';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
 @Injectable()
@@ -26,6 +27,20 @@ export class OwnershipService {
    */
   private getRepo(manager?: EntityManager) {
     return manager ? manager.getRepository(Ownership) : this.ownershipRepo;
+  }
+
+  private buildOwnershipWhere(
+    investorId: string,
+    assetId: string,
+    productId?: string | null,
+  ) {
+    if (productId) {
+      return { investorId, assetId, productId };
+    }
+    if (productId === null) {
+      return { investorId, assetId, productId: IsNull() };
+    }
+    return { investorId, assetId };
   }
 
   /**
@@ -52,15 +67,21 @@ export class OwnershipService {
     asset: Asset,
     shares: number,
     manager?: EntityManager,
+    productId?: string | null,
   ): Promise<void> {
     const repo = this.getRepo(manager);
+    const resolvedProductId = productId ?? null;
+
     const ownership = await repo.findOne({
-      where: { investorId: investor.id, assetId: asset.id },
+      where: this.buildOwnershipWhere(investor.id, asset.id, resolvedProductId),
     });
 
     if (ownership) {
       ownership.shares = Number(ownership.shares) + Number(shares);
       ownership.units = Number(ownership.units) + Number(shares);
+      if (resolvedProductId && !ownership.productId) {
+        ownership.productId = resolvedProductId;
+      }
       await repo.save(ownership);
     } else {
       const newOwnership = repo.create({
@@ -68,6 +89,10 @@ export class OwnershipService {
         investorId: investor.id,
         asset,
         assetId: asset.id,
+        product: resolvedProductId
+          ? ({ id: resolvedProductId } as InvestmentProduct)
+          : null,
+        productId: resolvedProductId,
         shares: Number(shares),
         units: Number(shares),
       });
@@ -90,6 +115,7 @@ export class OwnershipService {
             title: 'Shares Allocated',
             message: `${shares} shares have been added to your portfolio for asset "${asset.title || asset.id}".`,
             assetId: asset.id,
+            productId: resolvedProductId,
             shares,
             timestamp: new Date(),
           },
@@ -110,13 +136,23 @@ export class OwnershipService {
     assetId: string,
     units: number,
     manager?: EntityManager,
+    productId?: string | null,
   ): Promise<void> {
     const repo = this.getRepo(manager);
+    const resolvedProductId = productId ?? null;
 
-    const ownership = await repo.findOne({
-      where: { investorId, assetId },
+    let ownership = await repo.findOne({
+      where: this.buildOwnershipWhere(investorId, assetId, resolvedProductId),
       relations: ['asset'],
     });
+
+    // Fallback to asset-level row if tranche-specific row isn't found
+    if (!ownership && resolvedProductId) {
+      ownership = await repo.findOne({
+        where: { investorId, assetId },
+        relations: ['asset'],
+      });
+    }
 
     if (!ownership) {
       throw new BadRequestException(
@@ -147,6 +183,7 @@ export class OwnershipService {
             title: 'Units Sold / Transferred',
             message: `${units} units have been deducted from your portfolio.`,
             assetId,
+            productId: resolvedProductId,
             units,
             timestamp: new Date(),
           },
@@ -165,8 +202,10 @@ export class OwnershipService {
     assetId: string,
     units: number,
     manager?: EntityManager,
+    productId?: string | null,
   ): Promise<void> {
     const repo = this.getRepo(manager);
+    const resolvedProductId = productId ?? null;
 
     const investorProfile =
       typeof investor === 'string'
@@ -180,11 +219,18 @@ export class OwnershipService {
           )) || investor;
 
     const ownership = await repo.findOne({
-      where: { investorId: investorProfile.id, assetId },
+      where: this.buildOwnershipWhere(
+        investorProfile.id,
+        assetId,
+        resolvedProductId,
+      ),
     });
 
     if (ownership) {
       ownership.units = Number(ownership.units) + Number(units);
+      if (resolvedProductId && !ownership.productId) {
+        ownership.productId = resolvedProductId;
+      }
       await repo.save(ownership);
     } else {
       const newOwnership = repo.create({
@@ -192,6 +238,10 @@ export class OwnershipService {
         investorId: investorProfile.id,
         asset: { id: assetId } as Asset,
         assetId,
+        product: resolvedProductId
+          ? ({ id: resolvedProductId } as InvestmentProduct)
+          : null,
+        productId: resolvedProductId,
         shares: Number(units),
         units: Number(units),
       });
@@ -211,6 +261,7 @@ export class OwnershipService {
             title: 'Units Acquired',
             message: `${units} units have been successfully added to your portfolio.`,
             assetId,
+            productId: resolvedProductId,
             units,
             timestamp: new Date(),
           },
@@ -224,11 +275,23 @@ export class OwnershipService {
   /**
    * Helper for check balance/limits
    */
-  async getUserUnitsForAsset(userId: string, assetId: string): Promise<number> {
+  async getUserUnitsForAsset(
+    userId: string,
+    assetId: string,
+    productId?: string | null,
+  ): Promise<number> {
     const investor = await this.getInvestorByUserId(userId);
-    const ownership = await this.ownershipRepo.findOne({
+
+    if (productId) {
+      const trancheOwnership = await this.ownershipRepo.findOne({
+        where: { investorId: investor.id, assetId, productId },
+      });
+      return trancheOwnership?.units ? Number(trancheOwnership.units) : 0;
+    }
+
+    const rows = await this.ownershipRepo.find({
       where: { investorId: investor.id, assetId },
     });
-    return ownership?.units ? Number(ownership.units) : 0;
+    return rows.reduce((sum, r) => sum + Number(r.units || 0), 0);
   }
 }

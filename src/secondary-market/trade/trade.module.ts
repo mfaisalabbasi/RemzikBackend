@@ -12,13 +12,17 @@ import { TradeLockModule } from './trade-lock.module';
 import { User } from 'src/user/user.entity';
 import { EscrowModule } from 'src/escrow/escrow.module';
 import { OracleService } from './oracle.service';
+import { Asset } from 'src/asset/asset.entity';
+import { InvestmentProduct } from 'src/asset/investment-product.entity';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([
       Trade,
       SecondaryMarketListing,
-      User, // ✅ Entities must go inside forFeature
+      User,
+      Asset,
+      InvestmentProduct,
     ]),
     ListingModule,
     WalletModule,

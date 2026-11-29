@@ -4,7 +4,6 @@ import {
   NotFoundException,
   ForbiddenException,
   ConflictException,
-  InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -18,6 +17,7 @@ import { WalletService } from 'src/wallet/wallet.service';
 import { ListingStatus } from '../listing/enums/listing-status.enum';
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { Asset } from 'src/asset/asset.entity';
+import { InvestmentProduct } from 'src/asset/investment-product.entity';
 import { AuditService } from 'src/audit/audit.service';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
 import { CreateTradeDto } from './dto/create-trade.dto';
@@ -47,13 +47,65 @@ export class TradeService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private resolveTargetProduct(
+    asset: Asset | null | undefined,
+    productId?: string | null,
+    expectedTokenAddress?: string | null,
+  ): InvestmentProduct | undefined {
+    const products = Array.isArray(asset?.products) ? asset.products : [];
+    if (products.length === 0) return undefined;
+
+    if (productId) {
+      const byId = products.find((p) => p.id === productId);
+      if (byId) return byId;
+    }
+
+    if (expectedTokenAddress) {
+      const byAddress = products.find(
+        (p) =>
+          p.tokenAddress &&
+          p.tokenAddress.toLowerCase() === expectedTokenAddress.toLowerCase(),
+      );
+      if (byAddress) return byAddress;
+    }
+
+    return (
+      [...products]
+        .filter((p) => Boolean(p.tokenAddress))
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        )[0] ||
+      [...products].sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      )[0]
+    );
+  }
+
+  private resolveTokenAddress(
+    asset: Asset | null | undefined,
+    productId?: string | null,
+    expectedTokenAddress?: string | null,
+  ): string | undefined {
+    if (expectedTokenAddress) return expectedTokenAddress;
+    const targetProduct = this.resolveTargetProduct(
+      asset,
+      productId,
+      expectedTokenAddress,
+    );
+    return targetProduct?.tokenAddress ?? undefined;
+  }
+
   async createTrade(
     seller: InvestorProfile,
     dto: CreateTradeDto,
   ): Promise<Trade> {
+    const productId = dto.productId ?? null;
     const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
       seller.user.id,
       dto.assetId,
+      productId,
     );
     if (Number(ownedUnits) < Number(dto.units)) {
       throw new BadRequestException(
@@ -64,6 +116,8 @@ export class TradeService {
     const trade = this.tradeRepo.create({
       seller,
       asset: { id: dto.assetId } as Asset,
+      product: productId ? ({ id: productId } as InvestmentProduct) : null,
+      productId,
       units: dto.units,
       pricePerUnit: dto.pricePerUnit,
       totalPrice: Number(dto.units) * Number(dto.pricePerUnit),
@@ -100,6 +154,23 @@ export class TradeService {
             throw new BadRequestException('Listing is no longer active.');
           }
 
+          const asset = await manager.findOne(Asset, {
+            where: { id: listing.assetId },
+            relations: ['products'],
+          });
+
+          const listingProductId = (listing as any).productId ?? null;
+          const listingTokenAddress = (listing as any).tokenAddress ?? null;
+          const targetProduct = this.resolveTargetProduct(
+            asset,
+            listingProductId,
+            listingTokenAddress,
+          );
+          const resolvedProductId =
+            targetProduct?.id ?? listingProductId ?? null;
+          const resolvedTokenAddress =
+            listingTokenAddress || targetProduct?.tokenAddress || null;
+
           const sellerProfile = await this.ownershipService.getInvestorByUserId(
             listing.sellerId,
           );
@@ -117,6 +188,10 @@ export class TradeService {
             seller: sellerProfile,
             listingId: listing.id,
             asset: { id: listing.assetId } as Asset,
+            product: resolvedProductId
+              ? ({ id: resolvedProductId } as InvestmentProduct)
+              : null,
+            productId: resolvedProductId,
             units: Number(listing.unitsForSale),
             pricePerUnit: listing.pricePerUnit,
             totalPrice,
@@ -136,6 +211,8 @@ export class TradeService {
           return {
             success: true,
             tradeId: savedTrade.id,
+            productId: resolvedProductId,
+            tokenAddress: resolvedTokenAddress,
             status: TradeStatus.PENDING,
             settlementMode: savedTrade.settlementMode,
             listingId: listing.id,
@@ -154,6 +231,7 @@ export class TradeService {
             title: 'Trade Intent Created',
             message: `Your trade intent for listing ${listingId} has been initialized.`,
             tradeId: result.tradeId,
+            productId: result.productId,
             timestamp: new Date(),
           },
         );
@@ -166,6 +244,7 @@ export class TradeService {
               title: 'Listing Pending Sale',
               message: `A buyer has initiated a trade intent for your listing.`,
               tradeId: result.tradeId,
+              productId: result.productId,
               timestamp: new Date(),
             },
           );
@@ -258,7 +337,16 @@ export class TradeService {
   async verifyOnChainTrade(tradeId: string, txHash: string) {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
-      relations: ['buyer', 'buyer.user', 'seller', 'seller.user', 'asset'],
+      relations: [
+        'buyer',
+        'buyer.user',
+        'seller',
+        'seller.user',
+        'asset',
+        'asset.products',
+        'product',
+        'listing',
+      ],
     });
 
     if (!trade) {
@@ -285,6 +373,13 @@ export class TradeService {
       throw new BadRequestException('On-chain trade transaction reverted.');
     }
 
+    const resolvedProductId =
+      trade.productId ??
+      trade.product?.id ??
+      (trade.listing as any)?.productId ??
+      this.resolveTargetProduct(trade.asset)?.id ??
+      null;
+
     const result = await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
         const lockedTrade = await manager.findOne(Trade, {
@@ -310,6 +405,7 @@ export class TradeService {
           trade.asset.id,
           trade.units,
           manager,
+          resolvedProductId,
         );
 
         await this.ownershipService.addUnits(
@@ -317,9 +413,11 @@ export class TradeService {
           trade.asset.id,
           trade.units,
           manager,
+          resolvedProductId,
         );
 
         lockedTrade.status = TradeStatus.COMPLETED;
+        lockedTrade.productId = resolvedProductId;
         lockedTrade.txHash = txHash.toLowerCase();
         lockedTrade.settlementMode = SettlementMode.ON_CHAIN;
         const savedTrade = await manager.save(Trade, lockedTrade);
@@ -335,7 +433,7 @@ export class TradeService {
             adminId: trade.buyer.user.id,
             targetId: savedTrade.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `On-chain atomic trade intent verified successfully (TX: ${txHash})`,
+            reason: `On-chain atomic trade intent verified successfully (TX: ${txHash}, productId: ${resolvedProductId || 'legacy'})`,
           },
           manager,
         );
@@ -343,6 +441,7 @@ export class TradeService {
         return {
           success: true,
           tradeId,
+          productId: resolvedProductId,
           status: TradeStatus.COMPLETED,
           txHash,
         };
@@ -360,6 +459,7 @@ export class TradeService {
             title: 'Trade Completed!',
             message: `You successfully purchased ${trade.units} units of "${assetTitle}".`,
             tradeId,
+            productId: resolvedProductId,
             timestamp: new Date(),
           },
         );
@@ -372,6 +472,7 @@ export class TradeService {
             title: 'Units Sold Successfully',
             message: `You successfully sold ${trade.units} units of "${assetTitle}".`,
             tradeId,
+            productId: resolvedProductId,
             timestamp: new Date(),
           },
         );
@@ -389,7 +490,14 @@ export class TradeService {
   async getLiveStatus(tradeId: string, userId: string) {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
-      relations: ['buyer', 'buyer.user', 'seller', 'seller.user', 'asset'],
+      relations: [
+        'buyer',
+        'buyer.user',
+        'seller',
+        'seller.user',
+        'asset',
+        'product',
+      ],
     });
 
     if (!trade) {
@@ -430,11 +538,27 @@ export class TradeService {
 
           const asset = await manager.findOne(Asset, {
             where: { id: listing.assetId },
+            relations: ['products'],
           });
 
-          if (!asset || !asset.tokenAddress) {
+          const listingProductId = (listing as any).productId ?? null;
+          const listingTokenAddress = (listing as any).tokenAddress ?? null;
+          const targetProduct = this.resolveTargetProduct(
+            asset,
+            listingProductId,
+            listingTokenAddress,
+          );
+          const resolvedProductId =
+            targetProduct?.id ?? listingProductId ?? null;
+          const tokenAddress = this.resolveTokenAddress(
+            asset,
+            resolvedProductId,
+            listingTokenAddress,
+          );
+
+          if (!asset || !tokenAddress) {
             throw new BadRequestException(
-              'Asset or token address not found for oracle price validation.',
+              'Asset or tokenized product address not found for oracle price validation.',
             );
           }
 
@@ -448,8 +572,6 @@ export class TradeService {
           }
 
           try {
-            // totalTradePrice is in 6 decimals (USDC). Multiplying by 1000000000000n scales it to 18 decimals,
-            // matching the 18-decimal scale set by OracleService and the contract.
             const totalTradePriceBigInt = ethers.parseUnits(
               totalPrice.toString(),
               6,
@@ -458,7 +580,7 @@ export class TradeService {
               (totalTradePriceBigInt * 1000000000000n) / BigInt(units);
 
             const { min: minPerToken, max: maxPerToken } =
-              await this.blockchainService.getPriceBand(asset.tokenAddress);
+              await this.blockchainService.getPriceBand(tokenAddress);
 
             const buffer = minPerToken / 100n; // 1% buffer matching solidity
             const effectiveMin =
@@ -508,6 +630,10 @@ export class TradeService {
               seller: sellerProfile,
               listingId: listing.id,
               asset: { id: listing.assetId } as any,
+              product: resolvedProductId
+                ? ({ id: resolvedProductId } as InvestmentProduct)
+                : null,
+              productId: resolvedProductId,
               units: Number(listing.unitsForSale),
               pricePerUnit: listing.pricePerUnit,
               totalPrice,
@@ -526,7 +652,7 @@ export class TradeService {
                 adminId: buyer.user.id,
                 targetId: savedTrade.id,
                 action: AdminAction.TRADE_COMPLETED,
-                reason: `On-chain intent trade initialized, awaiting transaction submission.`,
+                reason: `On-chain intent trade initialized (productId: ${resolvedProductId || 'legacy'}), awaiting transaction submission.`,
               },
               manager,
             );
@@ -546,6 +672,10 @@ export class TradeService {
               seller: sellerProfile,
               listingId: listing.id,
               asset: { id: listing.assetId } as any,
+              product: resolvedProductId
+                ? ({ id: resolvedProductId } as InvestmentProduct)
+                : null,
+              productId: resolvedProductId,
               units: Number(listing.unitsForSale),
               pricePerUnit: listing.pricePerUnit,
               totalPrice,
@@ -586,7 +716,15 @@ export class TradeService {
       async (manager: EntityManager) => {
         let trade = await manager.findOne(Trade, {
           where: { listingId, status: TradeStatus.PENDING },
-          relations: ['seller', 'buyer', 'asset', 'seller.user', 'buyer.user'],
+          relations: [
+            'seller',
+            'buyer',
+            'asset',
+            'asset.products',
+            'product',
+            'seller.user',
+            'buyer.user',
+          ],
           lock: { mode: 'pessimistic_write' },
         });
 
@@ -601,6 +739,19 @@ export class TradeService {
           throw new NotFoundException('Listing not found');
         }
 
+        const asset = await manager.findOne(Asset, {
+          where: { id: listing.assetId },
+          relations: ['products'],
+        });
+
+        const resolvedProductId =
+          trade?.productId ??
+          trade?.product?.id ??
+          (listing as any).productId ??
+          this.resolveTargetProduct(asset, null, (listing as any).tokenAddress)
+            ?.id ??
+          null;
+
         const totalPrice =
           Number(listing.unitsForSale) * Number(listing.pricePerUnit);
         const sellerProfile = await this.ownershipService.getInvestorByUserId(
@@ -613,6 +764,10 @@ export class TradeService {
             seller: sellerProfile,
             listingId: listing.id,
             asset: { id: listing.assetId } as any,
+            product: resolvedProductId
+              ? ({ id: resolvedProductId } as InvestmentProduct)
+              : null,
+            productId: resolvedProductId,
             units: Number(listing.unitsForSale),
             pricePerUnit: listing.pricePerUnit,
             totalPrice,
@@ -624,6 +779,7 @@ export class TradeService {
         }
 
         trade.status = TradeStatus.COMPLETED;
+        trade.productId = resolvedProductId;
         trade.txHash = txHash;
         trade.settlementMode = SettlementMode.ON_CHAIN;
         const saved = await manager.save(Trade, trade);
@@ -633,6 +789,7 @@ export class TradeService {
           listing.assetId,
           Number(listing.unitsForSale),
           manager,
+          resolvedProductId,
         );
 
         await this.ownershipService.addUnits(
@@ -640,6 +797,7 @@ export class TradeService {
           listing.assetId,
           Number(listing.unitsForSale),
           manager,
+          resolvedProductId,
         );
 
         listing.status = ListingStatus.SOLD;
@@ -650,7 +808,7 @@ export class TradeService {
             adminId: buyer.user.id,
             targetId: saved.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `On-chain atomic trade synced successfully via indexer (TX: ${txHash})`,
+            reason: `On-chain atomic trade synced successfully via indexer (TX: ${txHash}, productId: ${resolvedProductId || 'legacy'})`,
           },
           manager,
         );
@@ -669,6 +827,7 @@ export class TradeService {
             title: 'Trade Synced & Completed',
             message: `Your on-chain trade has been successfully synced and completed.`,
             tradeId: savedTrade.id,
+            productId: savedTrade.productId,
             timestamp: new Date(),
           },
         );
@@ -684,7 +843,16 @@ export class TradeService {
     const tradeResult = await this.settlementMutex.runExclusive(async () => {
       const trade = await this.tradeRepo.findOne({
         where: { id: tradeId },
-        relations: ['seller', 'seller.user', 'buyer', 'buyer.user', 'asset'],
+        relations: [
+          'seller',
+          'seller.user',
+          'buyer',
+          'buyer.user',
+          'asset',
+          'asset.products',
+          'product',
+          'listing',
+        ],
       });
 
       if (!trade || trade.buyer.user.id !== currentUserId)
@@ -696,6 +864,13 @@ export class TradeService {
         throw new BadRequestException(
           `Cannot settle trade in ${trade.status} status`,
         );
+
+      const resolvedProductId =
+        trade.productId ??
+        trade.product?.id ??
+        (trade.listing as any)?.productId ??
+        this.resolveTargetProduct(trade.asset)?.id ??
+        null;
 
       const receipt = await this.blockchainService.settleTrade(
         trade.listingId,
@@ -728,15 +903,18 @@ export class TradeService {
           trade.asset.id,
           trade.units,
           manager,
+          resolvedProductId,
         );
         await this.ownershipService.addUnits(
           trade.buyer,
           trade.asset.id,
           trade.units,
           manager,
+          resolvedProductId,
         );
 
         txTrade.status = TradeStatus.COMPLETED;
+        txTrade.productId = resolvedProductId;
         txTrade.txHash = receipt.hash;
         txTrade.settlementMode = SettlementMode.OFF_CHAIN;
         await manager.save(Trade, txTrade);
@@ -752,7 +930,7 @@ export class TradeService {
             adminId: currentUserId,
             targetId: trade.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${receipt.hash}).`,
+            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${receipt.hash}, productId: ${resolvedProductId || 'legacy'}).`,
           },
           manager,
         );
@@ -771,6 +949,7 @@ export class TradeService {
             title: 'Escrow Settlement Completed',
             message: `Your trade for "${tradeResult.asset?.title || 'Asset'}" has been settled.`,
             tradeId,
+            productId: tradeResult.productId,
             timestamp: new Date(),
           },
         );
@@ -783,6 +962,7 @@ export class TradeService {
             title: 'Escrow Released & Paid',
             message: `Funds for your sold asset units have been released to your account.`,
             tradeId,
+            productId: tradeResult.productId,
             timestamp: new Date(),
           },
         );
@@ -798,7 +978,7 @@ export class TradeService {
 
   async getTrades() {
     return this.tradeRepo.find({
-      relations: ['seller', 'buyer', 'asset'],
+      relations: ['seller', 'buyer', 'asset', 'product'],
       order: { executedAt: 'DESC' },
     });
   }
@@ -815,9 +995,11 @@ export class TradeService {
         'seller',
         'buyer',
         'asset',
+        'product',
         'seller.user',
         'buyer.user',
         'listing',
+        'listing.product',
       ],
       order: { executedAt: 'DESC' },
     });
@@ -826,7 +1008,7 @@ export class TradeService {
   async getTradeForDispute(tradeId: string): Promise<Trade> {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
-      relations: ['buyer', 'seller', 'buyer.user', 'seller.user'],
+      relations: ['buyer', 'seller', 'buyer.user', 'seller.user', 'product'],
     });
     if (!trade) throw new BadRequestException('Trade record not found');
     if (
@@ -845,7 +1027,6 @@ export class TradeService {
   async cancelTradeIntent(tradeId: string, userId: string) {
     return await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
-        // 1. Fetch and lock ONLY the Trade entity directly without nullable relations
         const trade = await manager.findOne(Trade, {
           where: { id: tradeId },
           lock: { mode: 'pessimistic_write' },
@@ -855,7 +1036,6 @@ export class TradeService {
           throw new NotFoundException('Trade intent not found.');
         }
 
-        // 2. Fetch required relations separately if needed for validation
         const fullTrade = await manager.findOne(Trade, {
           where: { id: tradeId },
           relations: ['buyer', 'buyer.user'],
@@ -871,11 +1051,9 @@ export class TradeService {
           return { success: true, message: 'Trade is not in pending state.' };
         }
 
-        // 3. Update trade status
         trade.status = TradeStatus.CANCELLED;
         await manager.save(Trade, trade);
 
-        // 4. Restore the associated listing status back to ACTIVE
         if (trade.listingId) {
           const listing = await manager.findOne(SecondaryMarketListing, {
             where: { id: trade.listingId },

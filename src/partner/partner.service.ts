@@ -1,11 +1,12 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager } from 'typeorm';
+import { IsNull, Repository, EntityManager } from 'typeorm';
 import { PartnerProfile } from './partner.entity';
 import { CreatePartnerProfileDto } from './dto/create-partner-profile.dto';
 import { UpdatePartnerCompanyDto } from './dto/update-partner-only.dto';
@@ -13,7 +14,27 @@ import { PartnerStatus } from './enums/partner-status.enum';
 import { Asset } from '../asset/asset.entity';
 import { StorageService } from '../storage/storage.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+import { OrganizationService } from 'src/organization/organization.service';
+import { OrganizationAuditService } from 'src/organization/audit.service';
+import { OrganizationRole } from 'src/organization/enums/organization.enums';
 import { v4 as uuid } from 'uuid';
+
+interface PartnerScope {
+  profile: PartnerProfile;
+  organizationId: string | null;
+  orgRole: OrganizationRole | null;
+}
+
+const PARTNER_PROFILE_EDITOR_ROLES: OrganizationRole[] = [
+  OrganizationRole.ORG_ADMIN,
+  OrganizationRole.COMPLIANCE,
+];
+
+const PARTNER_DOC_EDITOR_ROLES: OrganizationRole[] = [
+  OrganizationRole.ORG_ADMIN,
+  OrganizationRole.COMPLIANCE,
+  OrganizationRole.ORIGINATOR,
+];
 
 @Injectable()
 export class PartnerService {
@@ -28,7 +49,64 @@ export class PartnerService {
 
     private readonly storageService: StorageService,
     private readonly notificationOrchestrator: NotificationOrchestrator,
+    private readonly orgService: OrganizationService,
+    private readonly auditService: OrganizationAuditService,
   ) {}
+
+  private async resolvePartnerScope(userId: string): Promise<PartnerScope> {
+    const activeOrg = await this.orgService.getActiveMembershipForUser(userId);
+    let profile = await this.partnerRepo.findOne({
+      where: { user: { id: userId } },
+      relations: ['user'],
+    });
+
+    if (!profile && activeOrg?.organization.legacyPartnerId) {
+      profile = await this.partnerRepo.findOne({
+        where: { id: activeOrg.organization.legacyPartnerId },
+        relations: ['user'],
+      });
+    }
+
+    if (!profile) {
+      throw new NotFoundException('Partner profile not found');
+    }
+
+    return {
+      profile,
+      organizationId: activeOrg?.organization.id ?? null,
+      orgRole: activeOrg?.membership.role ?? null,
+    };
+  }
+
+  private assertOrgRole(
+    orgRole: OrganizationRole | null,
+    allowed: OrganizationRole[],
+    actionLabel: string,
+  ) {
+    if (orgRole && !allowed.includes(orgRole)) {
+      throw new ForbiddenException(
+        `Role ${orgRole} cannot ${actionLabel}. Required: ${allowed.join(', ')}.`,
+      );
+    }
+  }
+
+  private async findScopedAssetsForProfile(
+    profile: PartnerProfile,
+    organizationId: string | null,
+  ): Promise<Asset[]> {
+    if (organizationId) {
+      return this.assetRepo.find({
+        where: [
+          { organizationId },
+          { partner: { id: profile.id }, organizationId: IsNull() },
+        ],
+      });
+    }
+
+    return this.assetRepo.find({
+      where: { partner: { id: profile.id } },
+    });
+  }
 
   async createProfile(
     userId: string,
@@ -56,6 +134,21 @@ export class PartnerService {
 
     const savedProfile = await repo.save(profile);
 
+    // Ensure an active organization exists for this partner user if none yet
+    const activeOrg = await this.orgService.getActiveMembershipForUser(userId);
+    if (!activeOrg) {
+      try {
+        await this.orgService.createOrganization(userId, {
+          legalName: dto.companyName,
+          tradingName: dto.companyName,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Could not auto-provision organization for partner ${userId}: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
+
     // 🛡️ NOTIFICATION: Inform partner profile submitted
     try {
       await this.notificationOrchestrator.buildAndSave(
@@ -76,15 +169,7 @@ export class PartnerService {
   }
 
   async getMyProfile(userId: string): Promise<PartnerProfile> {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-      relations: ['user'],
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Partner profile not found');
-    }
-
+    const { profile } = await this.resolvePartnerScope(userId);
     return profile;
   }
 
@@ -92,22 +177,38 @@ export class PartnerService {
     userId: string,
     dto: UpdatePartnerCompanyDto,
   ): Promise<PartnerProfile> {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-      relations: ['user'],
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Partner profile not found');
-    }
+    const { profile, organizationId, orgRole } =
+      await this.resolvePartnerScope(userId);
+    this.assertOrgRole(
+      orgRole,
+      PARTNER_PROFILE_EDITOR_ROLES,
+      'update company details',
+    );
 
     if (profile.status !== PartnerStatus.PENDING) {
       throw new BadRequestException('Cannot update company after approval');
     }
 
+    const previousCompanyName = profile.companyName;
     profile.companyName = dto.companyName;
+    const saved = await this.partnerRepo.save(profile);
 
-    return this.partnerRepo.save(profile);
+    if (organizationId) {
+      await this.auditService.record({
+        organizationId,
+        actorUserId: userId,
+        actorOrgRole: orgRole,
+        action: 'PARTNER_COMPANY_UPDATED',
+        entityType: 'PartnerProfile',
+        entityId: saved.id,
+        metadata: {
+          previousCompanyName,
+          companyName: saved.companyName,
+        },
+      });
+    }
+
+    return saved;
   }
 
   async updateStatus(id: string, status: PartnerStatus) {
@@ -194,14 +295,8 @@ export class PartnerService {
   }
 
   async getProfile(userId: string) {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-      relations: ['user'],
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Profile not found');
-    }
+    const { profile, organizationId, orgRole } =
+      await this.resolvePartnerScope(userId);
 
     return {
       id: profile.id,
@@ -212,44 +307,56 @@ export class PartnerService {
       name: profile.user?.name,
       email: profile.user?.email,
       phone: profile.user?.phone,
+      organizationId,
+      orgRole,
     };
   }
 
   async updateProfile(userId: string, body: any) {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-      relations: ['user'],
-    });
+    const { profile, organizationId, orgRole } =
+      await this.resolvePartnerScope(userId);
 
-    if (!profile) {
-      throw new NotFoundException('Profile not found');
+    if (orgRole === OrganizationRole.VIEWER) {
+      throw new ForbiddenException(
+        'VIEWER role has read-only access and cannot update profile details.',
+      );
     }
 
     if (body.address) profile.address = body.address;
     if (body.avatar) profile.avatar = body.avatar;
-    if (body.name) profile.user.name = body.name;
+    if (body.name && profile.user) profile.user.name = body.name;
 
     await this.partnerRepo.save(profile);
 
-    if (body.name) {
+    if (body.name && profile.user) {
       await this.partnerRepo.manager.save(profile.user);
+    }
+
+    if (organizationId) {
+      await this.auditService.record({
+        organizationId,
+        actorUserId: userId,
+        actorOrgRole: orgRole,
+        action: 'PARTNER_PROFILE_UPDATED',
+        entityType: 'PartnerProfile',
+        entityId: profile.id,
+        metadata: {
+          updatedFields: ['address', 'avatar', 'name'].filter(
+            (k) => body[k] !== undefined,
+          ),
+        },
+      });
     }
 
     return { message: 'Profile updated successfully' };
   }
 
   async getProfileStats(userId: string) {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-    });
-
-    if (!profile) {
-      throw new NotFoundException('Profile not found');
-    }
-
-    const assets = await this.assetRepo.find({
-      where: { partner: { id: profile.id } },
-    });
+    const { profile, organizationId } = await this.resolvePartnerScope(userId);
+    const assets = await this.findScopedAssetsForProfile(
+      profile,
+      organizationId,
+    );
 
     const totalAssets = assets.length;
     const totalFunding = assets.reduce(
@@ -268,12 +375,13 @@ export class PartnerService {
   }
 
   async uploadAvatar(userId: string, file: Express.Multer.File) {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-    });
+    const { profile, organizationId, orgRole } =
+      await this.resolvePartnerScope(userId);
 
-    if (!profile) {
-      throw new NotFoundException('Profile not found');
+    if (orgRole === OrganizationRole.VIEWER) {
+      throw new ForbiddenException(
+        'VIEWER role has read-only access and cannot upload files.',
+      );
     }
 
     if (!file) {
@@ -296,6 +404,17 @@ export class PartnerService {
     profile.avatar = avatarUrl;
     await this.partnerRepo.save(profile);
 
+    if (organizationId) {
+      await this.auditService.record({
+        organizationId,
+        actorUserId: userId,
+        actorOrgRole: orgRole,
+        action: 'PARTNER_AVATAR_UPDATED',
+        entityType: 'PartnerProfile',
+        entityId: profile.id,
+      });
+    }
+
     return {
       url: avatarUrl,
     };
@@ -315,11 +434,13 @@ export class PartnerService {
   }
 
   async uploadBusinessDocs(userId: string, files: any) {
-    const profile = await this.partnerRepo.findOne({
-      where: { user: { id: userId } },
-    });
-
-    if (!profile) throw new NotFoundException('Partner profile not found');
+    const { profile, organizationId, orgRole } =
+      await this.resolvePartnerScope(userId);
+    this.assertOrgRole(
+      orgRole,
+      PARTNER_DOC_EDITOR_ROLES,
+      'upload business compliance documents',
+    );
 
     if (profile.status === PartnerStatus.APPROVED) {
       throw new BadRequestException('Profile already approved');
@@ -350,6 +471,21 @@ export class PartnerService {
     profile.status = PartnerStatus.PENDING;
 
     await this.partnerRepo.save(profile);
+
+    if (organizationId) {
+      await this.auditService.record({
+        organizationId,
+        actorUserId: userId,
+        actorOrgRole: orgRole,
+        action: 'PARTNER_BUSINESS_DOCS_UPLOADED',
+        entityType: 'PartnerProfile',
+        entityId: profile.id,
+        metadata: {
+          hasCrDocument: Boolean(files?.crDocument?.[0]),
+          hasTaxDocument: Boolean(files?.taxDocument?.[0]),
+        },
+      });
+    }
 
     // 🛡️ NOTIFICATION: Inform partner documents uploaded
     try {

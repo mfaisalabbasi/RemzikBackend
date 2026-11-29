@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, IsNull } from 'typeorm';
 import { AssetStatus } from '../../../asset/enums/asset-status.enum';
-import { Asset } from '../../../asset/asset.entity';
+import { InvestmentProduct } from '../../../asset/investment-product.entity';
 
 @Injectable()
 export class AssetEventHandler {
@@ -16,51 +16,56 @@ export class AssetEventHandler {
     assetName: string,
     txHash: string,
   ): Promise<void> {
-    const assetRepo = this.dataSource.getRepository(Asset);
+    const productRepo = this.dataSource.getRepository(InvestmentProduct);
 
     try {
-      // 🛡️ Find asset by title/name or look up un-tokenized approved assets matching the deployment name
-      let asset = await assetRepo.findOne({
+      // Find matching product tranche by tokenAddress, productName, or parent asset title
+      let product = await productRepo.findOne({
         where: [
-          { tokenAddress: tokenAddress },
-          { title: assetName, status: AssetStatus.APPROVED },
+          { tokenAddress },
+          { productName: assetName },
+          { asset: { title: assetName, status: AssetStatus.APPROVED } },
         ],
+        relations: ['asset'],
       });
 
-      if (!asset) {
-        // Fallback: Pick the oldest APPROVED asset that doesn't have a token address yet
-        asset = await assetRepo.findOne({
-          where: { status: AssetStatus.APPROVED, tokenAddress: null as any },
+      if (!product) {
+        // Fallback: Pick the oldest un-tokenized product on an APPROVED physical asset
+        product = await productRepo.findOne({
+          where: {
+            tokenAddress: IsNull(),
+            asset: { status: AssetStatus.APPROVED },
+          },
+          relations: ['asset'],
           order: { createdAt: 'ASC' },
         });
       }
 
-      if (!asset) {
+      if (!product) {
         this.logger.warn(
-          `⚠️ AssetPodDeployed event received for "${assetName}" (Token: ${tokenAddress}), but no matching asset found in DB. (Tx: ${txHash})`,
+          `⚠️ AssetPodDeployed event received for "${assetName}" (Token: ${tokenAddress}), but no matching product tranche found in DB. (Tx: ${txHash})`,
         );
         return;
       }
 
       // Check if already fully in sync to avoid redundant DB writes
       if (
-        asset.tokenAddress === tokenAddress &&
-        asset.treasuryAddress === treasuryAddress &&
-        asset.governanceAddress === governanceAddress
+        product.tokenAddress === tokenAddress &&
+        product.treasuryAddress === treasuryAddress &&
+        product.governanceAddress === governanceAddress
       ) {
         return;
       }
 
-      // Self-healing sync
-      asset.tokenAddress = tokenAddress;
-      asset.treasuryAddress = treasuryAddress;
-      asset.governanceAddress = governanceAddress;
-      asset.status = AssetStatus.APPROVED;
+      // Self-healing sync onto the tranche product
+      product.tokenAddress = tokenAddress;
+      product.treasuryAddress = treasuryAddress;
+      product.governanceAddress = governanceAddress;
 
-      await assetRepo.save(asset);
+      await productRepo.save(product);
 
       this.logger.log(
-        `✅ [Self-Healed] Asset Pod successfully synced for "${asset.title}" -> Token: ${tokenAddress} (Tx: ${txHash})`,
+        `✅ [Self-Healed] Tranche Pod successfully synced for "${product.productName}" (Asset: ${product.asset?.title}) -> Token: ${tokenAddress} (Tx: ${txHash})`,
       );
     } catch (error: any) {
       this.logger.error(

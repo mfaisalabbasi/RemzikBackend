@@ -3,13 +3,15 @@ import {
   PrimaryGeneratedColumn,
   Column,
   ManyToOne,
+  JoinColumn,
   CreateDateColumn,
   Index,
 } from 'typeorm';
 import { InvestorProfile } from '../investor/investor.entity';
 import { Asset } from '../asset/asset.entity';
+import { InvestmentProduct } from '../asset/investment-product.entity';
 import { InvestmentStatus } from './enums/investment-status.enum';
-import { SettlementMode } from './dto/create-investment.dto'; // Adjust import path if needed
+import { SettlementMode } from './dto/create-investment.dto';
 
 @Entity('investments')
 @Index(['txHash'], { unique: true, where: '"txHash" IS NOT NULL' })
@@ -22,6 +24,17 @@ export class Investment {
 
   @ManyToOne(() => Asset, { nullable: false })
   asset: Asset;
+
+  @ManyToOne(() => InvestmentProduct, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'productId' })
+  product?: InvestmentProduct | null;
+
+  @Index()
+  @Column({ type: 'varchar', nullable: true })
+  productId?: string | null;
 
   @Column({
     type: 'decimal',
@@ -58,9 +71,6 @@ export class Investment {
   })
   unitPriceAtPurchase: number;
 
-  /**
-   * ✅ NEW: Settlement Mode (OFF_CHAIN or ON_CHAIN)
-   */
   @Column({
     type: 'enum',
     enum: SettlementMode,
@@ -68,9 +78,6 @@ export class Investment {
   })
   settlementMode: SettlementMode;
 
-  /**
-   * ✅ NEW: Web3 Intent Security Snapshots (Immutable audit trail)
-   */
   @Column({ nullable: true })
   expectedWalletAddress: string;
 
@@ -107,48 +114,42 @@ export class Investment {
 
   @Column({
     type: 'varchar',
-
     nullable: true,
   })
   walletAddress?: string;
 
   @Column({
     type: 'bigint',
-
     nullable: true,
   })
   blockNumber?: string;
 
   @Column({
     type: 'varchar',
-
     nullable: true,
   })
   blockHash?: string;
 
   @Column({
     type: 'text',
-
     nullable: true,
   })
   failureReason?: string;
+
   @Column({
     type: 'timestamp',
-
     nullable: true,
   })
   confirmedAt?: Date;
 
   @Column({
     type: 'timestamp',
-
     nullable: true,
   })
   failedAt?: Date;
 
   @Column({
     type: 'varchar',
-
     nullable: true,
   })
   expectedTokenAddress?: string;

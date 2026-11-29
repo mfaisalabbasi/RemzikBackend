@@ -3,10 +3,12 @@ import {
   PrimaryGeneratedColumn,
   Column,
   ManyToOne,
+  JoinColumn,
   CreateDateColumn,
   Index,
 } from 'typeorm';
 import { Asset } from 'src/asset/asset.entity';
+import { InvestmentProduct } from 'src/asset/investment-product.entity';
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { PayoutStatus } from './enums/payout-status.enum';
 
@@ -15,15 +17,26 @@ export enum DistributionMode {
   ON_CHAIN = 'ON_CHAIN',
 }
 
-// distribution.entity.ts
 @Entity('distributions')
-@Index(['batchId', 'investor'], { unique: true }) // 🛡️ Protects against duplicate payouts per batch
+@Index(['batchId', 'investor'], { unique: true })
+@Index(['asset', 'productId'])
 export class Distribution {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
   @ManyToOne(() => Asset, { nullable: false })
   asset!: Asset;
+
+  @ManyToOne(() => InvestmentProduct, {
+    onDelete: 'SET NULL',
+    nullable: true,
+  })
+  @JoinColumn({ name: 'productId' })
+  product?: InvestmentProduct | null;
+
+  @Index()
+  @Column({ type: 'varchar', nullable: true })
+  productId!: string | null;
 
   @ManyToOne(() => InvestorProfile, { nullable: false })
   investor!: InvestorProfile;
@@ -32,12 +45,11 @@ export class Distribution {
   amount!: number;
 
   @Column()
-  period!: string; // e.g., "Q1-2026"
+  period!: string;
 
   @Column({ type: 'enum', enum: PayoutStatus, default: PayoutStatus.PENDING })
   status!: PayoutStatus;
 
-  // 🚀 New fields for Hybrid On-Chain / Off-Chain Routing
   @Column({
     type: 'enum',
     enum: DistributionMode,
@@ -46,16 +58,16 @@ export class Distribution {
   distributionMode!: DistributionMode;
 
   @Column({ type: 'jsonb', nullable: true })
-  merkleProof!: string[]; // Stores individual Merkle proof array for on-chain claims
+  merkleProof!: string[];
 
   @Column({ nullable: true })
-  claimTxHash!: string; // Tracks the blockchain transaction hash when the user claims on-chain
+  claimTxHash!: string;
 
   @Column({ type: 'timestamp', nullable: true })
-  claimedAt!: Date; // Timestamp of the trustless claim event execution
+  claimedAt!: Date;
 
   @Column({ nullable: true })
-  batchId!: string; // Groups all payouts for one event (e.g., "RENT-JUNE-2026")
+  batchId!: string;
 
   @CreateDateColumn()
   createdAt!: Date;
