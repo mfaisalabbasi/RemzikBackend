@@ -6,6 +6,7 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { InjectQueue } from '@nestjs/bull';
@@ -36,7 +37,7 @@ import { Distribution } from '../distribution/distribution.entity';
 import { DataSource } from 'typeorm';
 
 @Injectable()
-export class InvestmentService {
+export class InvestmentService implements OnModuleInit {
   private readonly logger = new Logger(InvestmentService.name);
   private readonly provider: ethers.JsonRpcProvider;
 
@@ -86,6 +87,25 @@ export class InvestmentService {
       throw new Error('BLOCKCHAIN_RPC_URL is required.');
     }
     this.provider = new ethers.JsonRpcProvider(rpcUrl);
+  }
+
+  async onModuleInit() {
+    try {
+      await this.investmentQueue.add(
+        'expire-stale-intents',
+        {},
+        {
+          jobId: 'expire-stale-intents-cron',
+          repeat: { every: 60_000 },
+          removeOnComplete: true,
+          removeOnFail: false,
+        },
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Could not schedule repeatable expire-stale-intents job: ${err}`,
+      );
+    }
   }
 
   private resolveTargetProduct(
@@ -266,6 +286,7 @@ export class InvestmentService {
           throw new BadRequestException('Not enough shares available.');
         }
 
+        // Reserve shares upfront while PENDING; restored only if this investment transitions to FAILED
         token.availableShares = Number(token.availableShares) - shares;
         await manager.save(AssetToken, token);
 
@@ -414,6 +435,7 @@ export class InvestmentService {
 
         fullInvestment.status = InvestmentStatus.CONFIRMED;
         fullInvestment.txHash = txHash;
+        (fullInvestment as any).confirmedAt = new Date();
         return await manager.save(Investment, fullInvestment);
       },
     );
@@ -637,8 +659,16 @@ export class InvestmentService {
 
       const chainId = this.getBlockchainChainId();
 
+      // Reserve shares upfront while PENDING; restored if intent expires/fails before confirmation
       token.availableShares = Number(token.availableShares) - preciseShares;
       await queryRunner.manager.save(AssetToken, token);
+
+      const intentTtlMinutes = Number(
+        this.configService.get<string>('INVESTMENT_INTENT_TTL_MINUTES') || '15',
+      );
+      const intentExpiresAt = new Date(
+        Date.now() + Math.max(1, intentTtlMinutes) * 60 * 1000,
+      );
 
       const investment = queryRunner.manager.create(Investment, {
         investor,
@@ -660,6 +690,7 @@ export class InvestmentService {
         expectedStablecoinAmount: stablecoinAmount.toString(),
         expectedTokenAddress: tokenAddress,
         expectedTokenAmount: expectedTokenAmount.toString(),
+        intentExpiresAt,
       } as any);
 
       const savedInvestment = await queryRunner.manager.save(
@@ -720,7 +751,7 @@ export class InvestmentService {
         expectedStablecoinAddress: stablecoinAddress,
         expectedStablecoinAmount: stablecoinAmount.toString(),
         expectedTokenAmount: expectedTokenAmount.toString(),
-        expiresAt: null,
+        expiresAt: intentExpiresAt,
       };
     } catch (error: any) {
       await queryRunner.rollbackTransaction();
@@ -782,6 +813,45 @@ export class InvestmentService {
     }
 
     if (investment.status === InvestmentStatus.FAILED) {
+      // Allow late tx verification if the investment timed out earlier and hasn't been bound to another tx
+      if (!investment.txHash) {
+        await this.investmentRepo.manager.transaction(async (manager) => {
+          const locked = await manager.findOne(Investment, {
+            where: { id: investmentId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!locked || locked.status === InvestmentStatus.CONFIRMED) return;
+          if (!locked.txHash) {
+            locked.txHash = normalizedHash;
+            await manager.save(Investment, locked);
+          }
+        });
+
+        await this.investmentQueue.add(
+          'verify-onchain-investment',
+          {
+            investmentId,
+            txHash: normalizedHash,
+          },
+          {
+            jobId: `onchain-late-${investmentId}-${normalizedHash}`,
+            attempts: 15,
+            backoff: { type: 'fixed', delay: 5000 },
+            removeOnComplete: true,
+            removeOnFail: false,
+          },
+        );
+
+        return {
+          success: true,
+          investmentId,
+          status: InvestmentStatus.FAILED,
+          txHash: normalizedHash,
+          message:
+            'Intent had expired; checking if your transaction settled on-chain.',
+        };
+      }
+
       throw new ConflictException('This investment has already failed.');
     }
 
@@ -860,6 +930,40 @@ export class InvestmentService {
   }
 
   // =========================================================
+  // STALE PENDING EXPIRY / TIMEOUT RECOVERY
+  // =========================================================
+
+  async expireStalePendingInvestments(maxAgeMinutes?: number): Promise<number> {
+    const ttlMinutes =
+      maxAgeMinutes ??
+      Number(
+        this.configService.get<string>('INVESTMENT_INTENT_TTL_MINUTES') || '15',
+      );
+    const cutoff = new Date(Date.now() - Math.max(1, ttlMinutes) * 60 * 1000);
+
+    const staleInvestments = await this.investmentRepo
+      .createQueryBuilder('inv')
+      .select(['inv.id'])
+      .where('inv.status = :status', { status: InvestmentStatus.PENDING })
+      .andWhere(
+        '(inv.intentExpiresAt IS NOT NULL AND inv.intentExpiresAt <= :now) OR (inv.intentExpiresAt IS NULL AND inv.createdAt <= :cutoff)',
+        { now: new Date(), cutoff },
+      )
+      .getMany();
+
+    let expiredCount = 0;
+    for (const inv of staleInvestments) {
+      await this.handleInvestmentFailure(
+        inv.id,
+        'Investment intent timed out before completion.',
+      );
+      expiredCount += 1;
+    }
+
+    return expiredCount;
+  }
+
+  // =========================================================
   // BLOCKCHAIN VERIFICATION
   // =========================================================
 
@@ -884,7 +988,11 @@ export class InvestmentService {
       };
     }
 
-    if (investment.status === InvestmentStatus.FAILED) {
+    if (
+      investment.status === InvestmentStatus.FAILED &&
+      investment.txHash &&
+      investment.txHash.toLowerCase() !== txHash.toLowerCase()
+    ) {
       return {
         success: false,
         investmentId,
@@ -893,7 +1001,7 @@ export class InvestmentService {
     }
 
     if (
-      !investment.txHash ||
+      investment.txHash &&
       investment.txHash.toLowerCase() !== txHash.toLowerCase()
     ) {
       throw new ConflictException(
@@ -1169,12 +1277,23 @@ export class InvestmentService {
       );
     }
 
-    await this.finalizeVerifiedInvestment(
+    const finalized = await this.finalizeVerifiedInvestment(
       investmentId,
       txHash,
       receipt.blockNumber,
       receipt.blockHash,
     );
+
+    if (!finalized) {
+      return {
+        success: false,
+        investmentId,
+        status: InvestmentStatus.FAILED,
+        txHash,
+        reason:
+          'Transaction confirmed after timeout, but tranche shares were no longer available.',
+      };
+    }
 
     const reloaded = await this.investmentRepo.findOne({
       where: {
@@ -1234,8 +1353,8 @@ export class InvestmentService {
     txHash: string,
     blockNumber: number,
     blockHash: string | null,
-  ) {
-    await this.dataSource.transaction(async (manager) => {
+  ): Promise<boolean> {
+    return await this.dataSource.transaction(async (manager) => {
       const investment = await manager.findOne(Investment, {
         where: {
           id: investmentId,
@@ -1250,11 +1369,7 @@ export class InvestmentService {
       }
 
       if (investment.status === InvestmentStatus.CONFIRMED) {
-        return;
-      }
-
-      if (investment.status === InvestmentStatus.FAILED) {
-        throw new ConflictException('Cannot finalize a failed investment.');
+        return true;
       }
 
       const fullInvestment = await manager.findOne(Investment, {
@@ -1291,6 +1406,31 @@ export class InvestmentService {
         fullInvestment.expectedTokenAddress,
         (fullInvestment as any).productId,
       );
+
+      // If this investment previously timed out (FAILED), its shares were restored,
+      // so re-reserve only if sufficient shares are currently available.
+      if (investment.status === InvestmentStatus.FAILED) {
+        const token = await this.findLockedTrancheToken(
+          manager,
+          asset.id,
+          targetProduct?.id ?? (investment as any).productId,
+        );
+        const requiredShares = Number(investment.units || 0);
+        const currentAvailable = Number(token?.availableShares ?? 0);
+
+        if (!token || currentAvailable < requiredShares) {
+          this.logger.error(
+            `Late tx ${txHash} succeeded for timed-out investment ${investmentId}, but only ${currentAvailable} of ${requiredShares} shares remain available.`,
+          );
+          (investment as any).failureReason =
+            `${(investment as any).failureReason ? `${(investment as any).failureReason} | ` : ''}Late tx ${txHash} mined after timeout without available shares`;
+          await manager.save(Investment, investment);
+          return false;
+        }
+
+        token.availableShares = currentAvailable - requiredShares;
+        await manager.save(AssetToken, token);
+      }
 
       const existingOwnership = await manager.findOne(Ownership, {
         where: targetProduct?.id
@@ -1329,12 +1469,47 @@ export class InvestmentService {
       (investment as any).confirmedAt = new Date();
 
       await manager.save(Investment, investment);
+      return true;
     });
   }
 
   // =========================================================
   // FAILURE
   // =========================================================
+
+  async failUserInvestment(
+    userId: string,
+    investmentId: string,
+    reason: string,
+  ) {
+    const investment = await this.investmentRepo.findOne({
+      where: { id: investmentId },
+      relations: ['investor', 'investor.user'],
+    });
+
+    if (!investment) {
+      throw new NotFoundException('Investment not found.');
+    }
+
+    if (investment.investor?.user?.id !== userId) {
+      throw new ForbiddenException(
+        'You are not authorized to modify this investment.',
+      );
+    }
+
+    await this.handleInvestmentFailure(investmentId, reason);
+
+    const updated = await this.investmentRepo.findOne({
+      where: { id: investmentId },
+    });
+
+    return {
+      success: true,
+      investmentId,
+      status: updated?.status ?? InvestmentStatus.FAILED,
+      reason,
+    };
+  }
 
   private async failVerification(investmentId: string, reason: string) {
     await this.handleInvestmentFailure(investmentId, reason);
@@ -1368,11 +1543,11 @@ export class InvestmentService {
         return;
       }
 
-      if (investment.status === InvestmentStatus.CONFIRMED) {
-        return;
-      }
-
-      if (investment.status === InvestmentStatus.FAILED) {
+      // Never fail/restore an already confirmed investment or double-restore an already failed one
+      if (
+        investment.status === InvestmentStatus.CONFIRMED ||
+        investment.status === InvestmentStatus.FAILED
+      ) {
         return;
       }
 
@@ -1394,8 +1569,9 @@ export class InvestmentService {
         );
 
         if (token) {
+          const unitsToRestore = Math.max(0, Number(investment.units || 0));
           token.availableShares =
-            Number(token.availableShares) + Number(investment.units);
+            Number(token.availableShares || 0) + unitsToRestore;
 
           await manager.save(AssetToken, token);
         }

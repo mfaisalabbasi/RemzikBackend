@@ -212,21 +212,22 @@ export class AssetService {
     requestedOrgId?: string,
   ): Promise<Asset> {
     const scope = await this.resolveScope(userId, requestedOrgId);
-    if (!scope || !scope.partner) {
-      throw new BadRequestException(
-        'Partner profile or active organization context required',
+
+    if (!scope || !scope.organizationId) {
+      throw new ForbiddenException(
+        'An active organization is required before submitting assets. Please create or join an organization first.',
       );
     }
 
-    if (scope.orgRole && !ASSET_WRITER_ROLES.includes(scope.orgRole)) {
+    if (!scope.orgRole || !ASSET_WRITER_ROLES.includes(scope.orgRole)) {
       throw new ForbiddenException(
-        `Role ${scope.orgRole} is not permitted to create physical assets. Required: ORG_ADMIN or ORIGINATOR.`,
+        `Role ${scope.orgRole || 'MEMBER'} is not permitted to submit physical assets. Required: ORG_ADMIN or ORIGINATOR.`,
       );
     }
 
     if (
-      scope.partner.user?.isActive === false ||
-      scope.partner.status === 'FROZEN'
+      scope.partner?.user?.isActive === false ||
+      scope.partner?.status === 'FROZEN'
     ) {
       throw new BadRequestException(
         'Action blocked: Your account or partner profile is currently inactive or frozen.',
@@ -262,7 +263,7 @@ export class AssetService {
       ];
 
       const asset: Asset = this.assetRepo.create({
-        partner: scope.partner,
+        ...(scope.partner ? { partner: scope.partner } : {}),
         organizationId: scope.organizationId,
         type: dto.type,
         title: dto.title.trim(),
@@ -286,24 +287,22 @@ export class AssetService {
 
       const savedAsset = await this.assetRepo.save(asset);
 
-      if (scope.organizationId) {
-        await this.auditService.record({
-          organizationId: scope.organizationId,
-          actorUserId: userId,
-          actorOrgRole: scope.orgRole,
-          action: 'ASSET_SUBMITTED',
-          entityType: 'Asset',
-          entityId: savedAsset.id,
-          metadata: {
-            title: savedAsset.title,
-            type: savedAsset.type,
-            totalValue: savedAsset.totalValue,
-          },
-        });
-      }
+      await this.auditService.record({
+        organizationId: scope.organizationId,
+        actorUserId: userId,
+        actorOrgRole: scope.orgRole,
+        action: 'ASSET_SUBMITTED',
+        entityType: 'Asset',
+        entityId: savedAsset.id,
+        metadata: {
+          title: savedAsset.title,
+          type: savedAsset.type,
+          totalValue: savedAsset.totalValue,
+        },
+      });
 
       this.logger.log(
-        `Physical Asset ${savedAsset.id} created successfully by Partner ${scope.partner.id} (org: ${scope.organizationId ?? 'legacy'})`,
+        `Physical Asset ${savedAsset.id} created successfully for organization ${scope.organizationId} by user ${userId} (${scope.orgRole})`,
       );
       return savedAsset;
     } catch (err: unknown) {

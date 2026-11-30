@@ -16,16 +16,16 @@ export class InvestmentProcessor {
   @Process('process-investment')
   async handleInvestment(job: Job<{ investmentId: string }>): Promise<void> {
     const { investmentId } = job.data;
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
 
     this.logger.log(
-      `[Queue] Processing Hybrid investment ${investmentId} (Money Off-Chain, Ownership On-Chain)`,
+      `[Queue] Processing Hybrid investment ${investmentId} (attempt ${job.attemptsMade + 1}/${maxAttempts})`,
     );
 
     try {
       /**
-       * --------------------------------------------------------
        * 1. Load investment
-       * --------------------------------------------------------
        */
       const investment = await this.investmentService.getById(investmentId);
 
@@ -34,17 +34,12 @@ export class InvestmentProcessor {
       }
 
       /**
-       * --------------------------------------------------------
-       * 2. Idempotency
-       * --------------------------------------------------------
-       * Bull can retry a job. Never execute an already
-       * completed investment again. This stops the terminal loop.
+       * 2. Idempotency guards
        */
       if (investment.status === InvestmentStatus.CONFIRMED) {
         this.logger.warn(
           `[Queue] Investment ${investmentId} already confirmed. Skipping.`,
         );
-
         return;
       }
 
@@ -52,16 +47,11 @@ export class InvestmentProcessor {
         this.logger.warn(
           `[Queue] Investment ${investmentId} is already FAILED. Skipping.`,
         );
-
         return;
       }
 
       /**
-       * --------------------------------------------------------
        * 3. On-Chain Ownership Transfer Execution
-       * --------------------------------------------------------
-       * Money is handled off-chain, but token ownership
-       * and tokenization minting happen on-chain.
        */
       const txHash =
         await this.investmentService.executeBlockchainTransfer(investmentId);
@@ -73,9 +63,7 @@ export class InvestmentProcessor {
       }
 
       /**
-       * --------------------------------------------------------
        * 4. Finalize database state & transition to CONFIRMED
-       * --------------------------------------------------------
        */
       await this.investmentService.finalizeTokenization(investmentId, txHash);
 
@@ -86,28 +74,30 @@ export class InvestmentProcessor {
       const message = error?.message || 'Unknown investment processing error';
 
       this.logger.error(
-        `[Queue] Failed processing ${investmentId}: ${message}`,
+        `[Queue] Failed processing ${investmentId} (attempt ${job.attemptsMade + 1}/${maxAttempts}): ${message}`,
         error?.stack,
       );
 
       /**
-       * handleInvestmentFailure() must be idempotent.
-       * It should release reserved shares/funds exactly once.
+       * Only mark FAILED and restore shares once retries are exhausted so transient
+       * errors during retry attempts do not prematurely release reserved shares.
        */
-      try {
-        await this.investmentService.handleInvestmentFailure(
-          investmentId,
-          message,
-        );
-      } catch (failureError: any) {
-        this.logger.error(
-          `[Queue] Failed to mark investment ${investmentId} as failed: ${failureError?.message}`,
-          failureError?.stack,
-        );
+      if (isFinalAttempt) {
+        try {
+          await this.investmentService.handleInvestmentFailure(
+            investmentId,
+            message,
+          );
+        } catch (failureError: any) {
+          this.logger.error(
+            `[Queue] Failed to mark investment ${investmentId} as failed: ${failureError?.message}`,
+            failureError?.stack,
+          );
+        }
       }
 
       /**
-       * Re-throw so Bull can retry according to queue configuration.
+       * Re-throw so Bull can retry if attempts remain or mark job failed on final attempt.
        */
       throw error;
     }
@@ -123,5 +113,21 @@ export class InvestmentProcessor {
     const { investmentId, txHash } = job.data;
 
     return this.investmentService.verifyOnChainInvestment(investmentId, txHash);
+  }
+
+  @Process('expire-stale-intents')
+  async expireStaleIntents(job: Job<{ maxAgeMinutes?: number }>) {
+    const expiredCount =
+      await this.investmentService.expireStalePendingInvestments(
+        job.data?.maxAgeMinutes,
+      );
+
+    if (expiredCount > 0) {
+      this.logger.log(
+        `[Queue] Expired ${expiredCount} stale PENDING investment(s) and restored reserved shares.`,
+      );
+    }
+
+    return { expiredCount };
   }
 }

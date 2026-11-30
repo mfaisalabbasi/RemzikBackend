@@ -39,6 +39,20 @@ export class InvestmentController {
     private readonly investmentQueue: Queue,
   ) {}
 
+  private async isQueueAvailable(): Promise<boolean> {
+    try {
+      await Promise.race([
+        this.investmentQueue.client.ping(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('REDIS_TIMEOUT')), 800),
+        ),
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // =========================================================
   // OFF-CHAIN INVESTMENT
   // =========================================================
@@ -54,15 +68,8 @@ export class InvestmentController {
       );
     }
 
-    try {
-      await Promise.race([
-        this.investmentQueue.client.ping(),
-
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('REDIS_TIMEOUT')), 800),
-        ),
-      ]);
-    } catch {
+    const queueHealthy = await this.isQueueAvailable();
+    if (!queueHealthy) {
       throw new HttpException(
         'Investment service is temporarily unavailable.',
         HttpStatus.SERVICE_UNAVAILABLE,
@@ -95,17 +102,37 @@ export class InvestmentController {
     @Param('id') investmentId: string,
     @Body() dto: SubmitTxDto,
   ) {
-    // 1. Save the transaction hash to the investment record first
+    // 1. Save the transaction hash and queue verification
     await this.investmentService.submitOnChainTransaction(
       req.user.userId,
       investmentId,
       dto.txHash,
     );
 
-    // 2. Immediately execute full on-chain validation & finalization pipeline
+    // 2. Run initial on-chain verification pipeline
     return this.investmentService.verifyOnChainInvestment(
       investmentId,
       dto.txHash,
+    );
+  }
+
+  // =========================================================
+  // FAIL / CANCEL ABANDONED OR REJECTED INTENT
+  // =========================================================
+
+  @Post(':id/fail')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
+  async markFailed(
+    @Req() req: any,
+    @Param('id') investmentId: string,
+    @Body() body?: { reason?: string },
+  ) {
+    return this.investmentService.failUserInvestment(
+      req.user.userId,
+      investmentId,
+      body?.reason ||
+        'On-chain investment cancelled or failed before confirmation.',
     );
   }
 
@@ -130,35 +157,43 @@ export class InvestmentController {
   }
 
   // =========================================================
-  // LIVE INVESTMENT STATUS & AUTO-VERIFICATION
+  // LIVE INVESTMENT STATUS
   // =========================================================
 
   @Get(':id/db-status')
   @Roles(UserRole.INVESTOR)
   async getLiveInvestmentStatus(@Req() req: any, @Param('id') id: string) {
-    // 1. If PENDING and a transaction hash exists, try auto-triggering on-chain verification first
-    try {
-      const current = await this.investmentService.getLiveStatus(
-        id,
-        req.user.userId,
-      );
+    const current = await this.investmentService.getLiveStatus(
+      id,
+      req.user.userId,
+    );
 
-      if (
-        current &&
-        current.status === InvestmentStatus.PENDING &&
-        current.txHash
-      ) {
-        await this.investmentService.verifyOnChainInvestment(
-          id,
-          current.txHash,
-        );
-      }
-    } catch (error: any) {
-      // Suppress transient block-propagation errors, but let it proceed to fetch the latest db state
-      console.log('Auto-verification check warning:', error?.message);
+    if (
+      current &&
+      (current.status === InvestmentStatus.PENDING ||
+        current.status === InvestmentStatus.PROCESSING) &&
+      current.txHash &&
+      (await this.isQueueAvailable())
+    ) {
+      await this.investmentQueue.add(
+        'verify-onchain-investment',
+        {
+          investmentId: id,
+          txHash: current.txHash,
+        },
+        {
+          jobId: `onchain-poll-${id}-${current.txHash.toLowerCase()}`,
+          attempts: 15,
+          backoff: {
+            type: 'fixed',
+            delay: 5000,
+          },
+          removeOnComplete: true,
+          removeOnFail: false,
+        },
+      );
     }
 
-    // 2. Always return the freshest state from the database so the polling loop gets a valid status object
-    return this.investmentService.getLiveStatus(id, req.user.userId);
+    return current;
   }
 }

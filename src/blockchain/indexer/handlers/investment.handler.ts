@@ -39,28 +39,45 @@ export class InvestmentHandler {
     } = eventData;
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
-      // 1. First, check if this specific txHash was already recorded (Idempotency guard)
+      // 1. Idempotency guard: check if this specific txHash was already recorded
       const existingInvestment = await manager.findOne(Investment, {
         where: { txHash },
         lock: { mode: 'pessimistic_write' },
       });
 
       if (existingInvestment) {
-        if (existingInvestment.status !== InvestmentStatus.CONFIRMED) {
-          existingInvestment.status = InvestmentStatus.CONFIRMED;
-          await manager.save(existingInvestment);
+        if (existingInvestment.status === InvestmentStatus.CONFIRMED) {
+          this.logger.warn(
+            `⚠️ Transaction ${txHash} already confirmed. Skipping duplicate asset/share mutation.`,
+          );
+          return;
         }
-        this.logger.warn(
-          `⚠️ Transaction ${txHash} already recorded. Skipping duplicate asset/share mutation.`,
-        );
-        return;
+
+        if (
+          existingInvestment.status === InvestmentStatus.PENDING ||
+          existingInvestment.status === InvestmentStatus.PROCESSING
+        ) {
+          existingInvestment.status = InvestmentStatus.CONFIRMED;
+          existingInvestment.blockNumber = String(blockNumber);
+          existingInvestment.confirmedAt =
+            existingInvestment.confirmedAt || new Date();
+          await manager.save(existingInvestment);
+          this.logger.warn(
+            `⚠️ Transaction ${txHash} already recorded on active investment ${existingInvestment.id}; marked CONFIRMED.`,
+          );
+          return;
+        }
+        // If existingInvestment.status === InvestmentStatus.FAILED, fall through to late-settlement reconciliation
       }
 
-      // 2. Resolve Investor Profile
-      const investor = await manager.findOne(InvestorProfile, {
-        where: { user: { walletAddress: recipientWallet } },
-        relations: ['user'],
-      });
+      // 2. Resolve Investor Profile (case-insensitive wallet match)
+      const investor = await manager
+        .createQueryBuilder(InvestorProfile, 'investor')
+        .innerJoinAndSelect('investor.user', 'user')
+        .where('LOWER(user.walletAddress) = LOWER(:wallet)', {
+          wallet: recipientWallet,
+        })
+        .getOne();
 
       if (!investor) {
         this.logger.error(
@@ -70,10 +87,13 @@ export class InvestmentHandler {
       }
 
       // 3. Resolve InvestmentProduct & underlying Asset using tokenAddress
-      const product = await manager.findOne(InvestmentProduct, {
-        where: { tokenAddress },
-        relations: ['asset'],
-      });
+      const product = await manager
+        .createQueryBuilder(InvestmentProduct, 'product')
+        .leftJoinAndSelect('product.asset', 'asset')
+        .where('LOWER(product.tokenAddress) = LOWER(:tokenAddress)', {
+          tokenAddress,
+        })
+        .getOne();
 
       const asset = product?.asset;
       if (!product || !asset) {
@@ -83,91 +103,198 @@ export class InvestmentHandler {
         return;
       }
 
-      const token = await manager.findOne(AssetToken, {
-        where: { product: { id: product.id } },
-      });
+      const token = await manager
+        .createQueryBuilder(AssetToken, 'token')
+        .setLock('pessimistic_write')
+        .where('token.productId = :productId', { productId: product.id })
+        .getOne();
 
       const parsedUnits = Number(amountUnits);
-      const unitPrice = Number(token?.sharePrice || product.unitPrice || 0);
-      const totalCost = parsedUnits * unitPrice;
-
-      // Helper function to execute token lock down, tranche funding updates, ownership allocation, and saving
-      const processProductMutationAndAllocation = async () => {
-        if (token) {
-          const lockedToken = await manager
-            .getRepository(AssetToken)
-            .createQueryBuilder('token')
-            .setLock('pessimistic_write')
-            .where('token.id = :id', { id: token.id })
-            .getOne();
-
-          if (lockedToken) {
-            lockedToken.availableShares = Math.max(
-              0,
-              Number(lockedToken.availableShares) - parsedUnits,
-            );
-            await manager.save(lockedToken);
-          }
-        }
-
-        // Update InvestmentProduct tranche funding metrics
-        product.funded = Number(product.funded || 0) + totalCost;
-
-        const existingOwnership = await manager.findOne(Ownership, {
-          where: { investorId: investor.id, assetId: asset.id },
-        });
-
-        if (!existingOwnership) {
-          product.investors = Number(product.investors || 0) + 1;
-        }
-        await manager.save(product);
-
-        // Allocate shares via OwnershipService atomically
-        await this.ownershipService.addShares(
-          investor,
-          asset,
-          parsedUnits,
-          manager,
-        );
-      };
-
-      // 4. Check if there is a PENDING investment intent created by the API for this user/vault
-      const pendingInvestment = await manager.findOne(Investment, {
-        where: {
-          investor: { id: investor.id },
-          expectedVaultAddress: treasuryAddress,
-          status: InvestmentStatus.PENDING,
-        },
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      if (pendingInvestment) {
-        pendingInvestment.txHash = txHash;
-        pendingInvestment.status = InvestmentStatus.CONFIRMED;
-        await manager.save(pendingInvestment);
-
-        await processProductMutationAndAllocation();
-
-        this.logger.log(
-          `✅ [InvestmentIndexer] Confirmed pending investment intent ${pendingInvestment.id} | Shares Allocated | Tx: ${txHash}`,
+      if (!Number.isFinite(parsedUnits) || parsedUnits <= 0) {
+        this.logger.error(
+          `❌ Invalid amountUnits "${amountUnits}" in event for tx ${txHash}`,
         );
         return;
       }
 
-      // 5. Self-Healing Path: No API intent found, execute mutations
-      await processProductMutationAndAllocation();
+      const unitPrice = Number(token?.sharePrice || product.unitPrice || 0);
+      const totalCost = parsedUnits * unitPrice;
+
+      // Helper to decrement availableShares safely when shares were not already reserved
+      const deductAvailableSharesIfNeeded = async (
+        unitsToDeduct: number,
+        strictAvailability: boolean,
+      ): Promise<boolean> => {
+        if (!token) {
+          return true;
+        }
+
+        const currentAvailable = Number(token.availableShares ?? 0);
+
+        if (strictAvailability && currentAvailable < unitsToDeduct) {
+          this.logger.error(
+            `❌ Late tx ${txHash} arrived after timeout, but only ${currentAvailable} of ${unitsToDeduct} shares remain available on token ${token.id}. Manual reconciliation required.`,
+          );
+          return false;
+        }
+
+        token.availableShares = Math.max(0, currentAvailable - unitsToDeduct);
+        await manager.save(AssetToken, token);
+        return true;
+      };
+
+      // Helper to update tranche funding & allocate Ownership
+      const applyTrancheFundingAndOwnership = async (
+        unitsToAllocate: number,
+        costToAdd: number,
+      ): Promise<void> => {
+        const lockedProduct = await manager
+          .createQueryBuilder(InvestmentProduct, 'p')
+          .setLock('pessimistic_write')
+          .where('p.id = :id', { id: product.id })
+          .getOne();
+
+        if (lockedProduct) {
+          lockedProduct.funded = Number(lockedProduct.funded || 0) + costToAdd;
+
+          const existingOwnership = await manager.findOne(Ownership, {
+            where: {
+              investorId: investor.id,
+              assetId: asset.id,
+              productId: product.id,
+            },
+          });
+
+          if (!existingOwnership) {
+            lockedProduct.investors = Number(lockedProduct.investors || 0) + 1;
+          }
+
+          await manager.save(InvestmentProduct, lockedProduct);
+        }
+
+        await this.ownershipService.addShares(
+          investor,
+          asset,
+          unitsToAllocate,
+          manager,
+          product.id,
+        );
+      };
+
+      // 4A. Check for an active (PENDING or PROCESSING) investment intent
+      // Shares were ALREADY reserved when the intent was created, so do NOT subtract availableShares again.
+      const activeIntent = await manager
+        .createQueryBuilder(Investment, 'inv')
+        .setLock('pessimistic_write')
+        .where('inv.investorId = :investorId', { investorId: investor.id })
+        .andWhere('inv.status IN (:...statuses)', {
+          statuses: [InvestmentStatus.PENDING, InvestmentStatus.PROCESSING],
+        })
+        .andWhere(
+          '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
+          {
+            vault: treasuryAddress,
+            productId: product.id,
+          },
+        )
+        .orderBy('inv.createdAt', 'ASC')
+        .getOne();
+
+      if (activeIntent) {
+        const allocatedUnits = Number(activeIntent.units || parsedUnits);
+        const allocatedCost = Number(activeIntent.amount || totalCost);
+
+        activeIntent.txHash = txHash;
+        activeIntent.productId = activeIntent.productId || product.id;
+        activeIntent.blockNumber = String(blockNumber);
+        activeIntent.status = InvestmentStatus.CONFIRMED;
+        activeIntent.confirmedAt = new Date();
+        await manager.save(Investment, activeIntent);
+
+        await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
+
+        this.logger.log(
+          `✅ [InvestmentIndexer] Confirmed active investment intent ${activeIntent.id} | Shares Allocated | Tx: ${txHash}`,
+        );
+        return;
+      }
+
+      // 4B. Check if a previously timed-out / FAILED intent settled late on-chain
+      // Its shares were restored on failure/timeout, so re-reserve only if enough shares remain.
+      const timedOutIntent =
+        existingInvestment &&
+        existingInvestment.status === InvestmentStatus.FAILED
+          ? existingInvestment
+          : await manager
+              .createQueryBuilder(Investment, 'inv')
+              .setLock('pessimistic_write')
+              .where('inv.investorId = :investorId', {
+                investorId: investor.id,
+              })
+              .andWhere('inv.status = :status', {
+                status: InvestmentStatus.FAILED,
+              })
+              .andWhere(
+                '(inv.txHash IS NULL OR LOWER(inv.txHash) = LOWER(:txHash))',
+                { txHash },
+              )
+              .andWhere(
+                '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
+                {
+                  vault: treasuryAddress,
+                  productId: product.id,
+                },
+              )
+              .orderBy('inv.createdAt', 'DESC')
+              .getOne();
+
+      if (timedOutIntent) {
+        const allocatedUnits = Number(timedOutIntent.units || parsedUnits);
+        const allocatedCost = Number(timedOutIntent.amount || totalCost);
+
+        const reserved = await deductAvailableSharesIfNeeded(
+          allocatedUnits,
+          true,
+        );
+        if (!reserved) {
+          return;
+        }
+
+        timedOutIntent.txHash = txHash;
+        timedOutIntent.productId = timedOutIntent.productId || product.id;
+        timedOutIntent.blockNumber = String(blockNumber);
+        timedOutIntent.status = InvestmentStatus.CONFIRMED;
+        timedOutIntent.confirmedAt = new Date();
+        timedOutIntent.failureReason = `${timedOutIntent.failureReason ? `${timedOutIntent.failureReason} | ` : ''}Late on-chain tx ${txHash} confirmed after timeout`;
+        await manager.save(Investment, timedOutIntent);
+
+        await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
+
+        this.logger.log(
+          `✅ [InvestmentIndexer Late Settlement] Confirmed previously timed-out intent ${timedOutIntent.id} | Tx: ${txHash}`,
+        );
+        return;
+      }
+
+      // 5. Self-Healing Path: No prior intent found; reserve shares once and record confirmed investment
+      await deductAvailableSharesIfNeeded(parsedUnits, false);
+      await applyTrancheFundingAndOwnership(parsedUnits, totalCost);
 
       const newInvestment = manager.create(Investment, {
         investor,
         asset: { id: asset.id } as Asset,
+        product: { id: product.id } as InvestmentProduct,
+        productId: product.id,
         amount: totalCost,
         units: parsedUnits,
         unitPriceAtPurchase: unitPrice,
+        blockNumber: String(blockNumber),
         status: InvestmentStatus.CONFIRMED,
+        confirmedAt: new Date(),
         txHash,
       });
 
-      await manager.save(newInvestment);
+      await manager.save(Investment, newInvestment);
 
       this.logger.log(
         `✅ [InvestmentIndexer Self-Healed] Synced token release for wallet ${recipientWallet} | Tx: ${txHash} | Block: ${blockNumber}`,
