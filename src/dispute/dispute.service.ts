@@ -91,7 +91,6 @@ export class DisputeService {
       return saved;
     });
 
-    // 🛡️ NOTIFICATION: Inform user that dispute has been opened
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -133,85 +132,74 @@ export class DisputeService {
         );
       }
 
-      const updatedDispute = await this.dataSource.transaction(
-        async (manager) => {
-          let txReceipt: ethers.TransactionReceipt | null = null;
-          let txHash: string | null = null;
+      const isTradeDispute =
+        dispute.type === DisputeType.TRADE ||
+        dispute.type === DisputeType.SECONDARY_TRADE;
 
-          if (
-            dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER &&
-            (dispute.type === DisputeType.TRADE ||
-              dispute.type === DisputeType.SECONDARY_TRADE)
-          ) {
-            const trade = await manager.getRepository(Trade).findOne({
-              where: { id: dispute.referenceId },
-              relations: [
-                'seller',
-                'seller.user',
-                'buyer',
-                'buyer.user',
-                'asset',
-              ],
-            });
+      let txReceipt: ethers.TransactionReceipt | undefined;
+      let txHash: string | null = null;
 
-            const sellerAddr = trade?.seller.user?.walletAddress;
-            const buyerAddr = trade?.buyer.user?.walletAddress;
+      if (isTradeDispute) {
+        const trade = await this.tradeRepo.findOne({
+          where: { id: dispute.referenceId },
+          relations: ['seller', 'seller.user', 'buyer', 'buyer.user', 'asset'],
+        });
 
-            if (!sellerAddr || !buyerAddr) {
-              throw new BadRequestException(
-                'Trade participants lack valid wallet addresses.',
-              );
-            }
+        if (!trade) {
+          throw new BadRequestException('Trade not found');
+        }
 
-            const tokenAmount = trade!.units.toString();
-            this.logger.log(
-              `Initiating on-chain settlement for listingId=${trade!.listingId}, tokenAmount=${tokenAmount}`,
+        if (dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER) {
+          const sellerAddr = trade.seller?.user?.walletAddress;
+          const buyerAddr = trade.buyer?.user?.walletAddress;
+
+          if (!sellerAddr || !buyerAddr) {
+            throw new BadRequestException(
+              'Trade participants lack valid wallet addresses.',
             );
-
-            try {
-              txReceipt = await this.blockchainService.settleTrade(
-                String(trade!.listingId),
-                sellerAddr,
-                buyerAddr,
-                tokenAmount,
-              );
-              txHash = txReceipt!.hash;
-              this.logger.log(`On-chain settlement succeeded. TX: ${txHash}`);
-            } catch (blockchainErr: any) {
-              this.logger.error(
-                'RAW BLOCKCHAIN SETTLEMENT ERROR:',
-                blockchainErr,
-              );
-              throw new BadRequestException(
-                `On-chain release failed: ${blockchainErr.reason || blockchainErr.message}`,
-              );
-            }
           }
 
-          if (
-            dispute.type === DisputeType.TRADE ||
-            dispute.type === DisputeType.SECONDARY_TRADE
-          ) {
-            if (dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER) {
-              if (!txReceipt) {
-                throw new BadRequestException(
-                  'Missing blockchain transaction receipt.',
-                );
-              }
-              await this.handleFinancialResolution(
-                dispute.referenceId,
-                dto.status,
-                manager,
-                txReceipt,
-              );
-            } else {
-              await this.handleFinancialResolution(
-                dispute.referenceId,
-                dto.status,
-                manager,
-                undefined,
+          const tokenAmount = trade.units.toString();
+          this.logger.log(
+            `Initiating on-chain settlement for listingId=${trade.listingId}, tokenAmount=${tokenAmount}`,
+          );
+
+          try {
+            const receipt = await this.blockchainService.settleTrade(
+              String(trade.listingId),
+              sellerAddr,
+              buyerAddr,
+              tokenAmount,
+            );
+            if (!receipt) {
+              throw new BadRequestException(
+                'Missing blockchain transaction receipt.',
               );
             }
+            txReceipt = receipt;
+            txHash = receipt.hash;
+            this.logger.log(`On-chain settlement succeeded. TX: ${txHash}`);
+          } catch (blockchainErr: any) {
+            this.logger.error(
+              'RAW BLOCKCHAIN SETTLEMENT ERROR:',
+              blockchainErr,
+            );
+            throw new BadRequestException(
+              `On-chain release failed: ${blockchainErr.reason || blockchainErr.message}`,
+            );
+          }
+        }
+      }
+
+      const updatedDispute = await this.dataSource.transaction(
+        async (manager) => {
+          if (isTradeDispute) {
+            await this.handleFinancialResolution(
+              dispute.referenceId,
+              dto.status,
+              manager,
+              txReceipt,
+            );
           }
 
           dispute.status = dto.status;
@@ -220,22 +208,12 @@ export class DisputeService {
           dispute.resolvedAt = new Date();
           const saved = await manager.save(dispute);
 
-          if (
-            dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER ||
-            dto.status === DisputeStatus.RESOLVED_FAVOR_BUYER
-          ) {
-            await manager.update(Trade, dispute.referenceId, {
-              status: TradeStatus.COMPLETED as any,
-              ...(txHash && { txHash }),
-            });
-          }
-
           await this.auditService.log(
             {
               adminId,
               targetId: disputeId,
               action: AdminAction.DISPUTE_RESOLVED,
-              reason: `Resolution: ${dto.status}. Note: ${dto.adminNote}`,
+              reason: `Resolution: ${dto.status}. Note: ${dto.adminNote}${txHash ? ` | TX: ${txHash}` : ''}`,
             },
             manager,
           );
@@ -244,7 +222,6 @@ export class DisputeService {
         },
       );
 
-      // 🛡️ NOTIFICATION: Inform user about dispute resolution outcome
       try {
         await this.notificationOrchestrator.buildAndSave(
           dispute.userId,
@@ -280,13 +257,14 @@ export class DisputeService {
 
     if (!trade) throw new BadRequestException('Trade not found');
 
+    const productId = (trade as any).productId ?? null;
+
     switch (targetStatus) {
       case DisputeStatus.RESOLVED_FAVOR_BUYER:
         await this.escrowService.refundEscrowByTradeId(referenceId, manager);
-        break;
-
-      case DisputeStatus.FROZEN:
-        await this.escrowService.freezeEscrow(referenceId, manager);
+        await manager.update(Trade, referenceId, {
+          status: TradeStatus.COMPLETED,
+        });
         break;
 
       case DisputeStatus.RESOLVED_FAVOR_SELLER:
@@ -306,12 +284,14 @@ export class DisputeService {
             trade.asset.id,
             trade.units,
             manager,
+            productId,
           );
           await this.ownershipService.addUnits(
-            trade.buyer, // 👈 Passed InvestorProfile object directly
+            trade.buyer,
             trade.asset.id,
             trade.units,
             manager,
+            productId,
           );
 
           await manager.update(Trade, referenceId, {

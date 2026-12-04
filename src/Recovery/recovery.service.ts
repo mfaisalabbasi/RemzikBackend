@@ -36,17 +36,25 @@ export class RecoveryService {
   ): Promise<RecoveryRequestEntity> {
     const user = await this.userRepo.findOne({ where: { id: userId } });
 
-    const currentWallet = user?.walletAddress || dto.oldWallet || '';
-    if (!currentWallet) {
-      throw new BadRequestException('No active wallet found to recover from.');
+    const currentWallet =
+      user?.walletAddress ||
+      (dto.oldWallet && dto.oldWallet !== 'dummy' ? dto.oldWallet : '');
+    if (!currentWallet || !ethers.isAddress(currentWallet)) {
+      throw new BadRequestException(
+        'No valid active wallet found to recover from.',
+      );
     }
 
     const targetWallet =
-      dto.newWallet && dto.newWallet !== 'dummy' ? dto.newWallet : '';
+      dto.newWallet &&
+      dto.newWallet !== 'dummy' &&
+      ethers.isAddress(dto.newWallet)
+        ? ethers.getAddress(dto.newWallet)
+        : '';
 
     const recovery = this.recoveryRepo.create({
       userId,
-      oldWallet: currentWallet,
+      oldWallet: ethers.getAddress(currentWallet),
       newWallet: targetWallet,
       reason: dto.reason || 'Loss of device/privy access',
       documentUrls: [],
@@ -54,7 +62,6 @@ export class RecoveryService {
     });
     const savedRecovery = await this.recoveryRepo.save(recovery);
 
-    // 🛡️ NOTIFICATION: Inform user recovery initiated
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -101,10 +108,14 @@ export class RecoveryService {
     }
 
     const newWallet =
-      request.newWallet && request.newWallet !== 'dummy'
-        ? request.newWallet
-        : await this.blockchainService.generateEmbeddedWalletForUser(
-            user.privyUserId,
+      request.newWallet &&
+      request.newWallet !== 'dummy' &&
+      ethers.isAddress(request.newWallet)
+        ? ethers.getAddress(request.newWallet)
+        : ethers.getAddress(
+            await this.blockchainService.generateEmbeddedWalletForUser(
+              user.privyUserId,
+            ),
           );
 
     request.newWallet = newWallet;
@@ -117,7 +128,7 @@ export class RecoveryService {
 
       await this.blockchainService.ensureWalletWhitelisted(newWallet);
 
-      let txHash = '';
+      const txHashes: string[] = [];
 
       if (
         tokenAddress &&
@@ -132,12 +143,19 @@ export class RecoveryService {
               )
             : amount;
 
-        txHash = await this.blockchainService.executeWalletRecovery(
+        if (BigInt(resolvedAmount) <= 0n) {
+          throw new BadRequestException(
+            'Old wallet has zero balance for the specified token.',
+          );
+        }
+
+        const hash = await this.blockchainService.executeWalletRecovery(
           tokenAddress,
           request.oldWallet,
           newWallet,
           resolvedAmount,
         );
+        txHashes.push(hash);
       } else {
         const investorProfile = await this.userRepo.manager
           .getRepository('InvestorProfile')
@@ -153,7 +171,7 @@ export class RecoveryService {
           .getRepository(Ownership)
           .find({
             where: { investorId: (investorProfile as any).id },
-            relations: ['asset'],
+            relations: ['asset', 'product'],
           });
 
         if (!ownerships || ownerships.length === 0) {
@@ -162,10 +180,17 @@ export class RecoveryService {
           );
         }
 
+        const tokenAddresses = new Set<string>();
         for (const ownership of ownerships) {
-          const resolvedTokenAddress = (ownership.asset as any)?.tokenAddress;
-          if (!resolvedTokenAddress) continue;
+          const addr =
+            (ownership as any).product?.tokenAddress ||
+            (ownership.asset as any)?.tokenAddress;
+          if (addr && ethers.isAddress(addr)) {
+            tokenAddresses.add(ethers.getAddress(addr));
+          }
+        }
 
+        for (const resolvedTokenAddress of tokenAddresses) {
           const tokenBalance =
             await this.blockchainService.getAssetTokenBalance(
               resolvedTokenAddress,
@@ -173,33 +198,34 @@ export class RecoveryService {
             );
 
           if (BigInt(tokenBalance) > 0n) {
-            txHash = await this.blockchainService.executeWalletRecovery(
+            const hash = await this.blockchainService.executeWalletRecovery(
               resolvedTokenAddress,
               request.oldWallet,
               newWallet,
               tokenBalance,
             );
+            txHashes.push(hash);
           }
         }
 
-        if (!txHash) {
+        if (txHashes.length === 0) {
           throw new BadRequestException(
             'Found ownership records, but all token balances in the old wallet were zero.',
           );
         }
       }
 
+      // Update active user wallet only AFTER on-chain recovery succeeds
       await this.userRepo.update(
         { id: request.userId },
         { walletAddress: newWallet },
       );
 
-      request.txHash = txHash;
+      request.txHash = txHashes.join(',');
       request.status = RecoveryStatus.COMPLETED;
       request.completedAt = new Date();
       const savedRequest = await this.recoveryRepo.save(request);
 
-      // 🛡️ NOTIFICATION: Inform user recovery completed successfully
       try {
         await this.notificationOrchestrator.buildAndSave(
           request.userId,
@@ -220,16 +246,10 @@ export class RecoveryService {
 
       return savedRequest;
     } catch (error: any) {
-      if (request.newWallet && request.newWallet !== 'dummy') {
-        await this.userRepo
-          .update({ id: request.userId }, { walletAddress: request.newWallet })
-          .catch(() => {});
-      }
-
+      // Do NOT overwrite user.walletAddress on failure
       request.status = RecoveryStatus.REJECTED;
       await this.recoveryRepo.save(request);
 
-      // 🛡️ NOTIFICATION: Inform user recovery failed
       try {
         await this.notificationOrchestrator.buildAndSave(
           request.userId,
@@ -346,7 +366,6 @@ export class RecoveryService {
 
     await this.recoveryRepo.save(request);
 
-    // 🛡️ NOTIFICATION: Inform user recovery verification package submitted
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,

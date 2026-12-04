@@ -1,4 +1,3 @@
-// src/recovery/entities/recovery.entity.ts
 import { User } from 'src/user/user.entity';
 import {
   Entity,
@@ -6,7 +5,7 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
-  ManyToMany,
+  ManyToOne,
   JoinColumn,
 } from 'typeorm';
 
@@ -50,7 +49,8 @@ export class RecoveryRequestEntity {
 
   @Column({ nullable: true })
   txHash!: string;
-  @ManyToMany(() => User, (user) => user.recoveryRequests, {
+
+  @ManyToOne(() => User, (user) => user.recoveryRequests, {
     onDelete: 'CASCADE',
   })
   @JoinColumn({ name: 'userId' })
@@ -61,6 +61,7 @@ export class RecoveryRequestEntity {
 
   @UpdateDateColumn()
   updatedAt!: Date;
+
   @Column({ nullable: true })
   completedAt!: Date;
 }

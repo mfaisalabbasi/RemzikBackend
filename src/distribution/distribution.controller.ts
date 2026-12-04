@@ -12,6 +12,9 @@ import {
 } from '@nestjs/common';
 import { DistributionService } from './distribution.service';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
+import { RolesGuard } from 'src/auth/guards/roles.guard';
+import { Roles } from 'src/auth/decorators/roles.decorator';
+import { UserRole } from 'src/user/enums/user-role.enum';
 
 @Controller('distributions')
 export class DistributionController {
@@ -78,7 +81,8 @@ export class DistributionController {
     );
   }
 
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Get('admin/pending-batches')
   async getPendingBatches(
     @Headers() headers: Record<string, string | string[] | undefined>,
@@ -88,7 +92,8 @@ export class DistributionController {
     );
   }
 
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Post('admin/batches/:batchId/approve')
   async approveBatch(
     @Param('batchId') batchId: string,
@@ -103,7 +108,8 @@ export class DistributionController {
     );
   }
 
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Post('admin/batches/:batchId/reject')
   async rejectBatch(
     @Param('batchId') batchId: string,

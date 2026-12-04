@@ -357,187 +357,236 @@ export class DistributionService {
     actorUserId?: string,
     requestedOrgId?: string,
   ) {
-    let merkleMetadata: {
-      merkleRoot: string;
-      totalOnChainAmount: number;
-    } | null = null;
-    let assetAddress = '';
-    let batchProductId: string | null = null;
-    let batchOrgId: string | null = null;
-
     const cleanBatchId = batchId.trim();
 
-    const result = await this.dataSource.transaction(async (manager) => {
-      const pendingPayouts = await manager.find(Distribution, {
-        where: { batchId: cleanBatchId, status: PayoutStatus.PENDING },
-        relations: [
-          'investor',
-          'investor.user',
-          'asset',
-          'asset.partner',
-          'asset.partner.user',
-          'asset.products',
-          'product',
-        ],
+    const pendingPayouts = await this.distributionRepo.find({
+      where: { batchId: cleanBatchId, status: PayoutStatus.PENDING },
+      relations: [
+        'investor',
+        'investor.user',
+        'asset',
+        'asset.partner',
+        'asset.partner.user',
+        'asset.products',
+        'product',
+      ],
+    });
+
+    if (pendingPayouts.length === 0) {
+      throw new NotFoundException('Batch not found or already processed.');
+    }
+
+    const batchOrgId =
+      pendingPayouts[0].asset?.organizationId || requestedOrgId || null;
+    const partnerUserId = pendingPayouts[0].asset?.partner?.user?.id;
+    if (!partnerUserId) {
+      throw new BadRequestException(
+        'Partner user account not found for distribution batch.',
+      );
+    }
+
+    const assetTitle = pendingPayouts[0].asset.title;
+    const batchProductId =
+      pendingPayouts[0].productId ?? pendingPayouts[0].product?.id ?? null;
+    const resolvedAssetAddress = this.resolveTokenAddressForAsset(
+      pendingPayouts[0].asset,
+      batchProductId,
+    );
+
+    const totalGrossAmount = pendingPayouts.reduce(
+      (sum, p) => sum + Number(p.amount),
+      0,
+    );
+    const platformFee =
+      Math.round(totalGrossAmount * this.PLATFORM_FEE_PERCENT * 100) / 100;
+    const totalNetToInvestors =
+      Math.round((totalGrossAmount - platformFee) * 100) / 100;
+
+    const offChainList = pendingPayouts.filter(
+      (p) =>
+        (p.investor?.distributionMode ?? p.distributionMode) ===
+        DistributionMode.OFF_CHAIN,
+    );
+    const onChainList = pendingPayouts.filter(
+      (p) =>
+        (p.investor?.distributionMode ?? p.distributionMode) ===
+        DistributionMode.ON_CHAIN,
+    );
+
+    // Pre-compute allocations & Merkle tree before any state mutation
+    let distributedNetTotal = 0;
+    const offChainAllocations: Array<{
+      payout: (typeof offChainList)[0];
+      netYield: number;
+    }> = [];
+
+    for (let i = 0; i < offChainList.length; i++) {
+      const payout = offChainList[i];
+      const isLastOverall =
+        i === offChainList.length - 1 && onChainList.length === 0;
+
+      const individualNetYield = isLastOverall
+        ? Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100
+        : Math.round(
+            Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT) * 100,
+          ) / 100;
+
+      if (!isLastOverall) {
+        distributedNetTotal += individualNetYield;
+      }
+      offChainAllocations.push({ payout, netYield: individualNetYield });
+    }
+
+    let totalOnChainNetGross = 0;
+    const onChainEntries: Array<{
+      payout: (typeof onChainList)[0];
+      netYield: number;
+      address: string;
+      weiAmount: string;
+    }> = [];
+
+    for (let i = 0; i < onChainList.length; i++) {
+      const payout = onChainList[i];
+      const isLastOnChain =
+        i === onChainList.length - 1 && offChainList.length === 0;
+
+      const individualNetYield = isLastOnChain
+        ? Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100
+        : Math.round(
+            Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT) * 100,
+          ) / 100;
+
+      if (!isLastOnChain) {
+        distributedNetTotal += individualNetYield;
+      }
+
+      totalOnChainNetGross += individualNetYield;
+
+      const userWallet = payout.investor?.user?.walletAddress?.trim();
+      if (!userWallet || !ethers.isAddress(userWallet)) {
+        throw new BadRequestException(
+          `Investor ${payout.investor?.id} selected ON_CHAIN distribution but has no valid wallet address.`,
+        );
+      }
+
+      const normalizedAddress = ethers.getAddress(userWallet);
+      const weiAmountString = ethers
+        .parseUnits(individualNetYield.toFixed(2), this.TOKEN_DECIMALS)
+        .toString();
+
+      onChainEntries.push({
+        payout,
+        netYield: individualNetYield,
+        address: normalizedAddress,
+        weiAmount: weiAmountString,
       });
+    }
 
-      if (pendingPayouts.length === 0) {
-        throw new NotFoundException('Batch not found or already processed.');
-      }
+    onChainEntries.sort((a, b) => a.address.localeCompare(b.address));
 
-      this.logger.debug(
-        `[ApproveBatch] Found ${pendingPayouts.length} pending payouts for batch ${cleanBatchId}`,
-      );
+    const { root: merkleRoot, proofs } = this.generateMerkleTreeFromEntries(
+      onChainEntries.map((e) => ({
+        address: e.address,
+        weiAmount: e.weiAmount,
+      })),
+    );
 
-      batchOrgId =
-        pendingPayouts[0].asset?.organizationId || requestedOrgId || null;
-      const partnerUserId = pendingPayouts[0].asset.partner.user.id;
-      const assetTitle = pendingPayouts[0].asset.title;
-      batchProductId =
-        pendingPayouts[0].productId ?? pendingPayouts[0].product?.id ?? null;
-      assetAddress =
-        this.resolveTokenAddressForAsset(
-          pendingPayouts[0].asset,
-          batchProductId,
-        ) || '';
-
-      const totalGrossAmount = pendingPayouts.reduce(
-        (sum, p) => sum + Number(p.amount),
-        0,
-      );
-
-      const platformFee =
-        Math.round(totalGrossAmount * this.PLATFORM_FEE_PERCENT * 100) / 100;
-
-      await this.walletService.debitAvailable(
-        partnerUserId,
-        totalGrossAmount,
-        manager,
-      );
-      await this.walletService.credit(
-        partnerUserId,
-        0,
-        LedgerSource.DISTRIBUTION,
-        `DEBIT: Yield Payout for ${assetTitle}`,
-        manager,
-      );
-
-      if (platformFee > 0) {
-        await this.walletService.credit(
-          this.ADMIN_WALLET_USER_ID,
-          platformFee,
-          LedgerSource.DISTRIBUTION,
-          `REVENUE: 1% Fee from ${assetTitle} Distribution`,
-          manager,
+    // Anchor on-chain FIRST before marking ON_CHAIN claims READY so investors
+    // never see an unanchored batch as claimable.
+    let anchorTxHash: string | null = null;
+    if (onChainEntries.length > 0 || offChainAllocations.length > 0) {
+      if (!resolvedAssetAddress || !ethers.isAddress(resolvedAssetAddress)) {
+        throw new BadRequestException(
+          'Asset or tranche token contract address is missing or invalid for on-chain yield recording.',
         );
       }
+      const notaryTargetAddress = ethers.getAddress(resolvedAssetAddress);
 
-      const totalNetToInvestors =
-        Math.round((totalGrossAmount - platformFee) * 100) / 100;
-
-      const offChainList = pendingPayouts.filter(
-        (p) =>
-          (p.investor?.distributionMode ?? p.distributionMode) ===
-          DistributionMode.OFF_CHAIN,
-      );
-      const onChainList = pendingPayouts.filter(
-        (p) =>
-          (p.investor?.distributionMode ?? p.distributionMode) ===
-          DistributionMode.ON_CHAIN,
-      );
-
-      let distributedNetTotal = 0;
-
-      for (let i = 0; i < offChainList.length; i++) {
-        const payout = offChainList[i];
-        const isLastOverall =
-          i === offChainList.length - 1 && onChainList.length === 0;
-
-        let individualNetYield = 0;
-
-        if (isLastOverall) {
-          individualNetYield =
-            Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100;
-        } else {
-          const rawNetYield =
-            Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT);
-          individualNetYield = Math.round(rawNetYield * 100) / 100;
-          distributedNetTotal += individualNetYield;
-        }
-
-        await this.walletService.creditEarned(
-          payout.investor.user.id,
-          individualNetYield,
-          LedgerSource.DISTRIBUTION,
-          `CREDIT: Yield from ${assetTitle} (Net of Platform Fee)`,
-          manager,
-        );
-
-        payout.status = PayoutStatus.PAID;
-        payout.amount = individualNetYield;
-        await manager.save(payout);
-      }
-
-      let totalOnChainNetGross = 0;
-      const onChainEntries: Array<{
-        payout: (typeof onChainList)[0];
-        address: string;
-        weiAmount: string;
-      }> = [];
-
-      if (onChainList.length > 0) {
-        for (let i = 0; i < onChainList.length; i++) {
-          const payout = onChainList[i];
-          const isLastOnChain =
-            i === onChainList.length - 1 && offChainList.length === 0;
-
-          let individualNetYield = 0;
-          if (isLastOnChain) {
-            individualNetYield =
-              Math.round((totalNetToInvestors - distributedNetTotal) * 100) /
-              100;
-          } else {
-            const rawNetYield =
-              Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT);
-            individualNetYield = Math.round(rawNetYield * 100) / 100;
-            distributedNetTotal += individualNetYield;
-          }
-
-          payout.amount = individualNetYield;
-          totalOnChainNetGross += individualNetYield;
-
-          const userWallet = payout.investor?.user?.walletAddress?.trim();
-          if (!userWallet) {
-            throw new BadRequestException(
-              `Investor ${payout.investor?.id} selected ON_CHAIN distribution but has no linked wallet address.`,
-            );
-          }
-
-          const normalizedAddress = ethers.getAddress(userWallet);
-          const weiAmountString = ethers
-            .parseUnits(individualNetYield.toFixed(2), this.TOKEN_DECIMALS)
+      try {
+        if (onChainEntries.length > 0) {
+          const totalOnChainWei = ethers
+            .parseUnits(totalOnChainNetGross.toFixed(2), this.TOKEN_DECIMALS)
             .toString();
 
-          onChainEntries.push({
-            payout,
-            address: normalizedAddress,
-            weiAmount: weiAmountString,
-          });
+          this.logger.debug(
+            `[Merkle Debug] Anchoring root ${merkleRoot} for batch ${cleanBatchId}`,
+          );
+
+          const receipt =
+            await this.blockchainService.recordYieldWithMerkleOnChain(
+              cleanBatchId,
+              notaryTargetAddress,
+              merkleRoot,
+              totalOnChainWei,
+            );
+          anchorTxHash = receipt?.hash || null;
+        } else {
+          const netInvestorPayoutWei = ethers
+            .parseUnits(totalNetToInvestors.toFixed(2), this.TOKEN_DECIMALS)
+            .toString();
+
+          const tx = await this.blockchainService.recordYieldOnChain(
+            cleanBatchId,
+            notaryTargetAddress,
+            netInvestorPayoutWei,
+          );
+          anchorTxHash = tx?.hash || null;
+        }
+      } catch (error: any) {
+        this.logger.error(
+          `On-chain yield anchoring failed for batch ${cleanBatchId}: ${error?.message}`,
+        );
+        throw new BadRequestException(
+          `On-chain yield anchoring failed (batch remains PENDING): ${error?.reason || error?.message}`,
+        );
+      }
+    }
+
+    let result: any;
+    try {
+      result = await this.dataSource.transaction(async (manager) => {
+        await this.walletService.debitAvailable(
+          partnerUserId,
+          totalGrossAmount,
+          manager,
+        );
+        await this.walletService.credit(
+          partnerUserId,
+          0,
+          LedgerSource.DISTRIBUTION,
+          `DEBIT: Yield Payout for ${assetTitle}`,
+          manager,
+        );
+
+        if (platformFee > 0) {
+          await this.walletService.credit(
+            this.ADMIN_WALLET_USER_ID,
+            platformFee,
+            LedgerSource.DISTRIBUTION,
+            `REVENUE: 1% Fee from ${assetTitle} Distribution`,
+            manager,
+          );
         }
 
-        onChainEntries.sort((a, b) => a.address.localeCompare(b.address));
+        for (const item of offChainAllocations) {
+          await this.walletService.creditEarned(
+            item.payout.investor.user.id,
+            item.netYield,
+            LedgerSource.DISTRIBUTION,
+            `CREDIT: Yield from ${assetTitle} (Net of Platform Fee)`,
+            manager,
+          );
 
-        const { root: merkleRoot, proofs } = this.generateMerkleTreeFromEntries(
-          onChainEntries.map((e) => ({
-            address: e.address,
-            weiAmount: e.weiAmount,
-          })),
-        );
+          item.payout.status = PayoutStatus.PAID;
+          item.payout.amount = item.netYield;
+          await manager.save(item.payout);
+        }
 
         for (let i = 0; i < onChainEntries.length; i++) {
           const entry = onChainEntries[i];
           const proofArray = proofs[i] || [];
           entry.payout.merkleProof = proofArray;
+          entry.payout.amount = entry.netYield;
           entry.payout.status = 'READY' as PayoutStatus;
           entry.payout.distributionMode = DistributionMode.ON_CHAIN;
 
@@ -547,38 +596,40 @@ export class DistributionService {
           );
         }
 
-        merkleMetadata = {
-          merkleRoot,
-          totalOnChainAmount: totalOnChainNetGross,
+        return {
+          success: true,
+          summary: {
+            totalGross: totalGrossAmount,
+            remzikRevenue: platformFee,
+            netInvestorPayout: totalNetToInvestors,
+            batchId: cleanBatchId,
+            productId: batchProductId,
+            assetAddress: resolvedAssetAddress || '',
+            anchorTxHash,
+            offChainCount: offChainList.length,
+            onChainCount: onChainList.length,
+            merkleRoot: onChainEntries.length > 0 ? merkleRoot : null,
+            totalOnChainAmount: totalOnChainNetGross,
+          },
         };
+      });
+    } catch (dbErr: any) {
+      if (anchorTxHash) {
+        this.logger.error(
+          `[CRITICAL SYNC ALERT] Batch ${cleanBatchId} anchored on-chain (txHash=${anchorTxHash}), but DB commit failed: ${dbErr?.message}`,
+        );
       }
+      throw dbErr;
+    }
 
-      return {
-        success: true,
-        summary: {
-          totalGross: totalGrossAmount,
-          remzikRevenue: platformFee,
-          netInvestorPayout: totalNetToInvestors,
-          batchId: cleanBatchId,
-          productId: batchProductId,
-          assetAddress: assetAddress,
-          offChainCount: offChainList.length,
-          onChainCount: onChainList.length,
-          merkleRoot: merkleMetadata?.merkleRoot || null,
-          totalOnChainAmount: merkleMetadata?.totalOnChainAmount || 0,
-        },
-      };
-    });
-
-    const auditActorId = actorUserId;
-    if (batchOrgId && auditActorId) {
+    if (batchOrgId && actorUserId) {
       const membership = await this.orgService.getActiveMembershipForUser(
-        auditActorId,
+        actorUserId,
         batchOrgId,
       );
       await this.auditService.record({
         organizationId: batchOrgId,
-        actorUserId: auditActorId,
+        actorUserId,
         actorOrgRole: membership?.membership.role ?? null,
         action: 'DISTRIBUTION_BATCH_APPROVED',
         entityType: 'DistributionBatch',
@@ -587,50 +638,11 @@ export class DistributionService {
           totalGross: result.summary.totalGross,
           remzikRevenue: result.summary.remzikRevenue,
           netInvestorPayout: result.summary.netInvestorPayout,
+          anchorTxHash: result.summary.anchorTxHash,
           offChainCount: result.summary.offChainCount,
           onChainCount: result.summary.onChainCount,
         },
       });
-    }
-
-    try {
-      if (result.summary.merkleRoot) {
-        const totalOnChainWei = ethers
-          .parseUnits(
-            result.summary.totalOnChainAmount.toFixed(2),
-            this.TOKEN_DECIMALS,
-          )
-          .toString();
-
-        this.logger.debug(
-          `[Merkle Debug] Submitting root ${result.summary.merkleRoot} for batch ${cleanBatchId}`,
-        );
-
-        await this.blockchainService.recordYieldWithMerkleOnChain(
-          result.summary.batchId,
-          result.summary.assetAddress,
-          result.summary.merkleRoot,
-          totalOnChainWei,
-        );
-      } else {
-        const netInvestorPayoutWei = ethers
-          .parseUnits(
-            result.summary.netInvestorPayout.toFixed(2),
-            this.TOKEN_DECIMALS,
-          )
-          .toString();
-
-        await this.blockchainService.recordYieldOnChain(
-          result.summary.batchId,
-          result.summary.assetAddress,
-          netInvestorPayoutWei,
-        );
-      }
-    } catch (error) {
-      this.logger.error(
-        `Web3 Notary failed for batch ${cleanBatchId}, will retry via queue:`,
-        error,
-      );
     }
 
     return result;
