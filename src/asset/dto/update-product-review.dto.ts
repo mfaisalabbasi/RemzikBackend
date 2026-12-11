@@ -1,4 +1,4 @@
-import { IsEnum, IsOptional } from 'class-validator';
+import { IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
 import {
   OfferingStatus,
   ReviewGateStatus,
@@ -16,4 +16,9 @@ export class UpdateProductReviewDto {
   @IsOptional()
   @IsEnum(OfferingStatus)
   offeringStatus?: OfferingStatus;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  rejectionReason?: string;
 }

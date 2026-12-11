@@ -7,24 +7,20 @@ import { GovernanceHandler } from './handlers/governance.handler';
 import { MarketplaceHandler } from './handlers/marketplace.handler';
 import { YieldHandler } from './handlers/yield.handler';
 
-// 1. Identity Registry ABI fragments (Matched exact Solidity signatures with authorizedBy)
 const IDENTITY_REGISTRY_ABI = [
   'event IdentityUpdated(address indexed investor, bool isVerified, address indexed authorizedBy)',
   'event IdentityFreezeToggled(address indexed investor, bool isFrozen, address indexed authorizedBy)',
 ];
 
-// 2. Asset Factory ABI fragments (Matched Solidity parameter order: tokenAddress, treasuryAddress, governanceAddress, name)
 const ASSET_FACTORY_ABI = [
   'event AssetPodDeployed(address indexed tokenAddress, address indexed treasuryAddress, address indexed governanceAddress, string name)',
 ];
 
-// 3. Treasury Vault / Token ABI fragments
 const TREASURY_OR_TOKEN_ABI = [
   'event TokensReleased(address indexed token, address indexed recipient, uint256 amount)',
   'event Transfer(address indexed from, address indexed to, uint256 value)',
 ];
 
-// 4. Property Governance ABI fragments (Matched exact Solidity signatures)
 const PROPERTY_GOVERNANCE_ABI = [
   'event ProposalCreated(uint256 indexed proposalId, string description, uint256 deadline)',
   'event Voted(uint256 indexed proposalId, address voter, bool support, uint256 weight)',
@@ -32,7 +28,6 @@ const PROPERTY_GOVERNANCE_ABI = [
   'event LiquidationActivated(address indexed tokenAddress)',
 ];
 
-// 5. Marketplace ABI fragments
 const MARKETPLACE_ABI = [
   'event ListingCreated(string indexed listingId, address indexed seller, address indexed token, uint256 amount)',
   'event ListingCancelled(string indexed listingId)',
@@ -40,19 +35,17 @@ const MARKETPLACE_ABI = [
   'event OnChainTradeExecuted(string indexed listingId, address indexed buyer, uint256 unitsBought, uint256 totalCost)',
 ];
 
-// 6. Yield Notary ABI fragments (Updated with Merkle root and Claim support)
+// Exact YieldNotary.sol event signatures
 const YIELD_NOTARY_ABI = [
-  'event YieldRecorded(bytes32 indexed batchId, address indexed propertyAddress, uint256 totalNetYield)',
-  'event YieldRecordedWithMerkle(bytes32 indexed batchId, address indexed propertyAddress, bytes32 indexed merkleRoot, uint256 totalOnChainAmount)',
+  'event YieldRecorded(bytes32 indexed batchId, address indexed property, uint256 amount, uint256 timestamp)',
+  'event YieldBatchMerkleRecorded(bytes32 indexed batchId, address indexed property, bytes32 merkleRoot, uint256 totalAmount, uint256 timestamp)',
   'event YieldClaimed(bytes32 indexed batchId, address indexed account, uint256 amount, uint256 timestamp)',
 ];
 
-// 7. Recovery Manager ABI fragments (Added missing event)
 const RECOVERY_MANAGER_ABI = [
   'event WalletRecovered(address indexed oldWallet, address indexed newWallet, address indexed tokenAddress, uint256 amount, uint256 timestamp)',
 ];
 
-// 8. Price Oracle ABI fragments (Added missing event)
 const PRICE_ORACLE_ABI = [
   'event BandUpdated(address indexed token, uint256 lowerBound, uint256 upperBound, uint256 timestamp)',
 ];
@@ -74,7 +67,6 @@ export class IndexerRouter {
   );
   private readonly priceOracleInterface = new Interface(PRICE_ORACLE_ABI);
 
-  // Master list of interfaces for universal fallback matching
   private readonly allInterfaces = [
     { name: 'IdentityRegistry', iface: this.identityInterface },
     { name: 'AssetFactory', iface: this.assetFactoryInterface },
@@ -103,7 +95,6 @@ export class IndexerRouter {
     blockNumber: number = 0,
   ): Promise<string> {
     try {
-      // 1. Identity Registry
       const identityParsed = this.parseLog(
         this.identityInterface,
         topics,
@@ -128,7 +119,6 @@ export class IndexerRouter {
         }
       }
 
-      // 2. Asset Factory
       const assetParsed = this.parseLog(
         this.assetFactoryInterface,
         topics,
@@ -148,7 +138,6 @@ export class IndexerRouter {
         }
       }
 
-      // 3. Treasury / Token
       const treasuryParsed = this.parseLog(
         this.treasuryOrTokenInterface,
         topics,
@@ -171,7 +160,6 @@ export class IndexerRouter {
         }
       }
 
-      // 4. Property Governance
       const governanceParsed = this.parseLog(
         this.governanceInterface,
         topics,
@@ -204,7 +192,6 @@ export class IndexerRouter {
         }
       }
 
-      // 5. Marketplace
       const marketplaceParsed = this.parseLog(
         this.marketplaceInterface,
         topics,
@@ -248,7 +235,6 @@ export class IndexerRouter {
         }
       }
 
-      // 6. Yield Notary
       const yieldParsed = this.parseLog(
         this.yieldNotaryInterface,
         topics,
@@ -259,20 +245,20 @@ export class IndexerRouter {
           case 'YieldRecorded':
             await this.yieldHandler.handleYieldRecorded({
               batchId: yieldParsed.args['batchId'],
-              propertyAddress: yieldParsed.args['propertyAddress'],
-              totalNetYield: yieldParsed.args['totalNetYield'].toString(),
+              propertyAddress: yieldParsed.args['property'],
+              totalNetYield: yieldParsed.args['amount'].toString(),
               txHash,
             });
             return 'YieldRecorded';
-          case 'YieldRecordedWithMerkle':
+          case 'YieldBatchMerkleRecorded':
             await this.yieldHandler.handleYieldBatchMerkleRecorded({
               batchId: yieldParsed.args['batchId'],
-              propertyAddress: yieldParsed.args['propertyAddress'],
+              propertyAddress: yieldParsed.args['property'],
               merkleRoot: yieldParsed.args['merkleRoot'],
-              totalAmount: yieldParsed.args['totalOnChainAmount'].toString(),
+              totalAmount: yieldParsed.args['totalAmount'].toString(),
               txHash,
             });
-            return 'YieldRecordedWithMerkle';
+            return 'YieldBatchMerkleRecorded';
           case 'YieldClaimed':
             await this.yieldHandler.handleYieldClaimed({
               batchId: yieldParsed.args['batchId'],
@@ -284,7 +270,6 @@ export class IndexerRouter {
         }
       }
 
-      // 7. Recovery Manager
       const recoveryParsed = this.parseLog(
         this.recoveryManagerInterface,
         topics,
@@ -297,7 +282,6 @@ export class IndexerRouter {
         }
       }
 
-      // 8. Price Oracle
       const oracleParsed = this.parseLog(
         this.priceOracleInterface,
         topics,
@@ -310,7 +294,6 @@ export class IndexerRouter {
         }
       }
 
-      // 🛡️ UNIVERSAL FALLBACK: Scan all known interfaces
       for (const item of this.allInterfaces) {
         const fallbackParsed = this.parseLog(item.iface, topics, data);
         if (fallbackParsed) {

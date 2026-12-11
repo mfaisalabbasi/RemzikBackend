@@ -321,7 +321,32 @@ export class InvestmentProductService {
     return qb.getMany();
   }
 
-  async getProductsByAsset(assetId: string): Promise<InvestmentProduct[]> {
+  async getProductsByAsset(
+    assetId: string,
+    requesterId?: string,
+    isAdmin = false,
+    requestedOrgId?: string,
+  ): Promise<InvestmentProduct[]> {
+    const asset = await this.assetRepo.findOne({
+      where: { id: assetId },
+      relations: ['partner', 'partner.user'],
+    });
+    if (!asset) {
+      throw new NotFoundException('Asset not found');
+    }
+
+    if (!isAdmin) {
+      if (!requesterId) {
+        throw new ForbiddenException('Authentication required');
+      }
+      const scope = await this.resolveScope(requesterId, requestedOrgId);
+      const isDirectOwner = asset.partner?.user?.id === requesterId;
+      const inScope = scope ? this.doesAssetBelongToScope(asset, scope) : false;
+      if (!isDirectOwner && !inScope && asset.status !== AssetStatus.APPROVED) {
+        throw new ForbiddenException('Access denied to asset tranches');
+      }
+    }
+
     return this.productRepo.find({
       where: { asset: { id: assetId } },
       relations: ['asset'],
@@ -341,6 +366,15 @@ export class InvestmentProductService {
     });
     if (!product) {
       throw new NotFoundException('Investment product not found');
+    }
+
+    if (
+      product.tokenAddress &&
+      (dto.legalReviewStatus || dto.shariahReviewStatus)
+    ) {
+      throw new BadRequestException(
+        'Cannot modify compliance review gates on an already tokenized product.',
+      );
     }
 
     const orgId = product.asset?.organizationId || requestedOrgId || null;
@@ -364,6 +398,20 @@ export class InvestmentProductService {
     }
     if (dto.shariahReviewStatus) {
       product.shariahReviewStatus = dto.shariahReviewStatus;
+    }
+
+    const hasRejectedGate =
+      product.legalReviewStatus === ReviewGateStatus.REJECTED ||
+      product.shariahReviewStatus === ReviewGateStatus.REJECTED;
+
+    if (
+      hasRejectedGate &&
+      (dto.offeringStatus === OfferingStatus.APPROVED ||
+        dto.offeringStatus === OfferingStatus.ACTIVE)
+    ) {
+      throw new BadRequestException(
+        'Cannot approve or activate a product while Legal or Islamic Finance review is REJECTED.',
+      );
     }
 
     const computed = this.computeOfferingStatus(
@@ -412,6 +460,9 @@ export class InvestmentProductService {
           legalReviewStatus: saved.legalReviewStatus,
           shariahReviewStatus: saved.shariahReviewStatus,
           offeringStatus: saved.offeringStatus,
+          ...(dto.rejectionReason?.trim()
+            ? { rejectionReason: dto.rejectionReason.trim() }
+            : {}),
         },
       });
     }

@@ -1,4 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { GovernanceProposal } from './governance.entity';
@@ -62,18 +67,36 @@ export class GovernanceService {
     duration: number,
     productId?: string | null,
   ) {
+    const cleanDescription = String(description || '').trim();
+    const numericDuration = Number(duration);
+
+    if (!cleanDescription) {
+      throw new BadRequestException('Proposal description is required.');
+    }
+    if (!Number.isFinite(numericDuration) || numericDuration <= 0) {
+      throw new BadRequestException(
+        'Proposal duration must be greater than zero.',
+      );
+    }
+
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
       relations: ['partner', 'partner.user', 'products'],
     });
+
+    if (!asset) {
+      throw new NotFoundException(`Asset ${assetId} not found.`);
+    }
 
     const { product, governanceAddress } = this.resolveProductAndGovernance(
       asset,
       productId,
     );
 
-    if (!asset || !governanceAddress) {
-      throw new Error('Asset governance contract not found.');
+    if (!governanceAddress) {
+      throw new NotFoundException(
+        'Governance contract not deployed for this asset or tranche.',
+      );
     }
 
     const resolvedProductId = product?.id ?? productId ?? null;
@@ -81,14 +104,14 @@ export class GovernanceService {
     try {
       const tx = await this.blockchainService.createProposalOnChain(
         governanceAddress,
-        description,
-        duration,
+        cleanDescription,
+        Math.floor(numericDuration),
       );
 
       const receipt = await tx.wait();
 
       if (!receipt || receipt.status === 0) {
-        throw new Error('On-chain proposal transaction failed.');
+        throw new BadRequestException('On-chain proposal transaction failed.');
       }
 
       let onChainProposalId: number | undefined = undefined;
@@ -104,7 +127,9 @@ export class GovernanceService {
             onChainProposalId = Number(parsed.args.proposalId);
             break;
           }
-        } catch (e) {}
+        } catch {
+          // Ignore unrelated logs
+        }
       }
 
       if (onChainProposalId === undefined) {
@@ -120,8 +145,8 @@ export class GovernanceService {
         proposalId: onChainProposalId,
         asset: { id: assetId },
         productId: resolvedProductId,
-        description,
-        status: 'PENDING',
+        description: cleanDescription,
+        status: 'ACTIVE',
         txHash: tx.hash,
       });
 
@@ -152,7 +177,15 @@ export class GovernanceService {
       this.logger.error(
         `Proposal creation failed for asset ${assetId}: ${error.message}`,
       );
-      throw error;
+      if (
+        error instanceof NotFoundException ||
+        error instanceof BadRequestException
+      ) {
+        throw error;
+      }
+      throw new BadRequestException(
+        error.message || 'Failed to create governance proposal.',
+      );
     }
   }
 
@@ -161,27 +194,43 @@ export class GovernanceService {
     proposalId: number,
     productId?: string | null,
   ) {
+    const numericProposalId = Number(proposalId);
+    if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
+      throw new BadRequestException('Invalid proposal ID.');
+    }
+
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
       relations: ['partner', 'partner.user', 'products'],
     });
+
+    if (!asset) {
+      throw new NotFoundException(`Asset ${assetId} not found.`);
+    }
 
     const { product, governanceAddress } = this.resolveProductAndGovernance(
       asset,
       productId,
     );
 
-    if (!asset || !governanceAddress) throw new Error('Asset not found.');
+    if (!governanceAddress) {
+      throw new NotFoundException(
+        'Governance contract not deployed for this asset or tranche.',
+      );
+    }
 
     const resolvedProductId = product?.id ?? productId ?? null;
 
     try {
       await this.blockchainService.executeProposalOnChain(
         governanceAddress,
-        proposalId,
+        numericProposalId,
       );
 
-      const whereClause: any = { asset: { id: assetId }, proposalId };
+      const whereClause: any = {
+        asset: { id: assetId },
+        proposalId: numericProposalId,
+      };
       if (resolvedProductId) {
         whereClause.productId = resolvedProductId;
       }
@@ -196,8 +245,8 @@ export class GovernanceService {
             'governance.proposal_executed',
             {
               title: 'Governance Proposal Executed',
-              message: `Proposal #${proposalId} for asset "${asset.title}" has been successfully executed.`,
-              proposalId,
+              message: `Proposal #${numericProposalId} for asset "${asset.title}" has been successfully executed.`,
+              proposalId: numericProposalId,
               assetId,
               productId: resolvedProductId,
               timestamp: new Date(),
@@ -215,7 +264,15 @@ export class GovernanceService {
       this.logger.error(
         `Execution failed for asset ${assetId}: ${error.message}`,
       );
-      throw error;
+      if (
+        error instanceof NotFoundException ||
+        error instanceof BadRequestException
+      ) {
+        throw error;
+      }
+      throw new BadRequestException(
+        error.message || 'Failed to execute proposal.',
+      );
     }
   }
 
@@ -225,13 +282,17 @@ export class GovernanceService {
     productId?: string | null,
   ) {
     if (!assetId || !governanceAddress) {
-      throw new Error('Missing assetId or governanceAddress.');
+      throw new BadRequestException('Missing assetId or governanceAddress.');
     }
 
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
       relations: ['partner', 'partner.user'],
     });
+
+    if (!asset) {
+      throw new NotFoundException(`Asset ${assetId} not found.`);
+    }
 
     const proposalWhere: any = productId
       ? { asset: { id: assetId }, productId }
@@ -249,14 +310,14 @@ export class GovernanceService {
       }
 
       try {
-        const partnerUserId = asset?.partner?.user?.id;
+        const partnerUserId = asset.partner?.user?.id;
         if (partnerUserId) {
           await this.notificationOrchestrator.buildAndSave(
             partnerUserId,
             'governance.liquidated',
             {
               title: 'Asset Liquidated',
-              message: `The liquidation kill-switch has been triggered for asset "${asset?.title || assetId}".`,
+              message: `The liquidation kill-switch has been triggered for asset "${asset.title || assetId}".`,
               assetId,
               productId: productId || null,
               timestamp: new Date(),
@@ -272,10 +333,11 @@ export class GovernanceService {
       if (
         error.message?.includes('EnforcedPause') ||
         error.message?.includes('0xd93c0665') ||
-        error.data === '0xd93c0665'
+        error.data === '0xd93c0665' ||
+        error?.info?.error?.data === '0xd93c0665'
       ) {
         this.logger.warn(
-          `⚠️ Asset ${assetId} is already paused/liquidated on-chain. Syncing local database state...`,
+          `Asset ${assetId} is already paused/liquidated on-chain. Syncing local database state...`,
         );
 
         await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
@@ -294,7 +356,15 @@ export class GovernanceService {
       this.logger.error(
         `Liquidation failed for asset ${assetId}: ${error.message}`,
       );
-      throw error;
+      if (
+        error instanceof NotFoundException ||
+        error instanceof BadRequestException
+      ) {
+        throw error;
+      }
+      throw new BadRequestException(
+        error.message || 'Failed to trigger liquidation.',
+      );
     }
   }
 }

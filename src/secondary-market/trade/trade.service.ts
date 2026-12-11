@@ -47,6 +47,35 @@ export class TradeService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private async assertTraderWhitelisted(
+    user: any,
+    roleLabel: 'buyer' | 'seller',
+  ): Promise<void> {
+    if (!user?.id) {
+      throw new NotFoundException(
+        `Associated ${roleLabel} user account not found.`,
+      );
+    }
+
+    const walletAddress = String(
+      user.walletAddress || user.wallet_address || '',
+    ).trim();
+
+    if (!walletAddress || !ethers.isAddress(walletAddress)) {
+      throw new BadRequestException(
+        `A valid verified wallet address is required for ${roleLabel} secondary market activity.`,
+      );
+    }
+
+    const isWhitelisted =
+      await this.blockchainService.isVerified(walletAddress);
+    if (!isWhitelisted) {
+      throw new ForbiddenException(
+        `${roleLabel === 'buyer' ? 'Buyer' : 'Seller'} wallet is not whitelisted on the identity registry.`,
+      );
+    }
+  }
+
   private resolveTargetProduct(
     asset: Asset | null | undefined,
     productId?: string | null,
@@ -101,6 +130,8 @@ export class TradeService {
     seller: InvestorProfile,
     dto: CreateTradeDto,
   ): Promise<Trade> {
+    await this.assertTraderWhitelisted(seller?.user, 'seller');
+
     const productId = dto.productId ?? null;
     const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
       seller.user.id,
@@ -128,14 +159,13 @@ export class TradeService {
     return this.tradeRepo.save(trade);
   }
 
-  // =========================================================
-  // 1. CREATE ON-CHAIN TRADE INTENT (PENDING STATUS)
-  // =========================================================
   async createTradeIntent(
     listingId: string,
     buyer: InvestorProfile,
     settlementMode: 'OFF_CHAIN' | 'ON_CHAIN' = 'ON_CHAIN',
   ) {
+    await this.assertTraderWhitelisted(buyer?.user, 'buyer');
+
     if (!this.tradeLockService.lock(listingId)) {
       throw new BadRequestException('Transaction in progress...');
     }
@@ -174,6 +204,7 @@ export class TradeService {
           const sellerProfile = await this.ownershipService.getInvestorByUserId(
             listing.sellerId,
           );
+          await this.assertTraderWhitelisted(sellerProfile?.user, 'seller');
 
           const totalPrice =
             Number(listing.unitsForSale) * Number(listing.pricePerUnit);
@@ -222,7 +253,6 @@ export class TradeService {
         },
       );
 
-      // 🛡️ NOTIFICATION: Inform buyer and seller trade intent created
       try {
         await this.notificationOrchestrator.buildAndSave(
           buyer.user.id,
@@ -259,9 +289,6 @@ export class TradeService {
     }
   }
 
-  // =========================================================
-  // 2. SUBMIT ON-CHAIN TRANSACTION HASH
-  // =========================================================
   async submitOnChainTransaction(
     userId: string,
     tradeId: string,
@@ -331,9 +358,6 @@ export class TradeService {
     };
   }
 
-  // =========================================================
-  // 3. VERIFY ON-CHAIN TRANSACTION & FINALIZE OWNERSHIP
-  // =========================================================
   async verifyOnChainTrade(tradeId: string, txHash: string) {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
@@ -448,7 +472,6 @@ export class TradeService {
       },
     );
 
-    // 🛡️ NOTIFICATION: Inform buyer and seller trade completed successfully
     try {
       const assetTitle = trade.asset?.title || 'Asset Shares';
       if (trade.buyer?.user?.id) {
@@ -484,9 +507,6 @@ export class TradeService {
     return result;
   }
 
-  // =========================================================
-  // 4. LIVE STATUS POLLING
-  // =========================================================
   async getLiveStatus(tradeId: string, userId: string) {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
@@ -511,14 +531,13 @@ export class TradeService {
     return trade;
   }
 
-  // =========================================================
-  // 5. LEGACY/FALLBACK EXECUTE & INDEXER SYNC METHODS
-  // =========================================================
   async executeTrade(
     listingId: string,
     buyer: InvestorProfile,
     settlementMode: 'OFF_CHAIN' | 'ON_CHAIN' = 'OFF_CHAIN',
   ): Promise<Trade> {
+    await this.assertTraderWhitelisted(buyer?.user, 'buyer');
+
     if (!this.tradeLockService.lock(listingId)) {
       throw new BadRequestException('Transaction in progress...');
     }
@@ -562,7 +581,6 @@ export class TradeService {
             );
           }
 
-          // 🛡️ EXACT MIRROR OF SOLIDITY _checkPriceBand LOGIC FOR OFF-CHAIN TRADES
           const units = Number(listing.unitsForSale);
           const pricePerUnit = Number(listing.pricePerUnit);
           const totalPrice = units * pricePerUnit;
@@ -582,7 +600,7 @@ export class TradeService {
             const { min: minPerToken, max: maxPerToken } =
               await this.blockchainService.getPriceBand(tokenAddress);
 
-            const buffer = minPerToken / 100n; // 1% buffer matching solidity
+            const buffer = minPerToken / 100n;
             const effectiveMin =
               minPerToken > buffer ? minPerToken - buffer : 0n;
             const effectiveMax = maxPerToken + buffer;
@@ -605,13 +623,23 @@ export class TradeService {
           const sellerProfile = await this.ownershipService.getInvestorByUserId(
             listing.sellerId,
           );
+          await this.assertTraderWhitelisted(sellerProfile?.user, 'seller');
 
           if (settlementMode === 'ON_CHAIN') {
-            const stablecoinAddress = this.configService.get<string>(
-              'NEXT_PUBLIC_STABLECOIN_ADDRESS',
-            )!;
+            const stablecoinAddress =
+              this.configService.get<string>('DEFAULT_STABLECOIN_ADDRESS') ||
+              this.configService.get<string>('NEXT_PUBLIC_STABLECOIN_ADDRESS');
+            if (!stablecoinAddress) {
+              throw new BadRequestException(
+                'Stablecoin address is not configured.',
+              );
+            }
             const marketplaceAddress =
               this.blockchainService.getMarketplaceAddress();
+            const requiredAllowanceWei = ethers.parseUnits(
+              totalPrice.toString(),
+              6,
+            );
 
             const buyerAllowance = await this.blockchainService.getAllowance(
               stablecoinAddress,
@@ -619,9 +647,9 @@ export class TradeService {
               marketplaceAddress,
             );
 
-            if (buyerAllowance < BigInt(totalPrice)) {
+            if (buyerAllowance < requiredAllowanceWei) {
               throw new BadRequestException(
-                'Insufficient MockUSDC allowance. Please approve the marketplace first.',
+                'Insufficient stablecoin allowance. Please approve the marketplace first.',
               );
             }
 
@@ -637,7 +665,7 @@ export class TradeService {
               units: Number(listing.unitsForSale),
               pricePerUnit: listing.pricePerUnit,
               totalPrice,
-              status: TradeStatus.LOCKED,
+              status: TradeStatus.PENDING,
               settlementMode: SettlementMode.ON_CHAIN,
               executedAt: new Date(),
             });
@@ -645,7 +673,7 @@ export class TradeService {
             const savedTrade = await manager.save(trade);
 
             listing.status = ListingStatus.PENDING;
-            await manager.save(listing);
+            await manager.save(SecondaryMarketListing, listing);
 
             await this.auditService.log(
               {
@@ -697,7 +725,7 @@ export class TradeService {
             );
 
             listing.status = ListingStatus.PENDING;
-            await manager.save(listing);
+            await manager.save(SecondaryMarketListing, listing);
             return savedTrade;
           }
         },
@@ -714,19 +742,25 @@ export class TradeService {
   ): Promise<Trade> {
     const savedTrade = await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
-        let trade = await manager.findOne(Trade, {
+        const lockedTrade = await manager.findOne(Trade, {
           where: { listingId, status: TradeStatus.PENDING },
-          relations: [
-            'seller',
-            'buyer',
-            'asset',
-            'asset.products',
-            'product',
-            'seller.user',
-            'buyer.user',
-          ],
           lock: { mode: 'pessimistic_write' },
         });
+
+        let trade = lockedTrade
+          ? await manager.findOne(Trade, {
+              where: { id: lockedTrade.id },
+              relations: [
+                'seller',
+                'buyer',
+                'asset',
+                'asset.products',
+                'product',
+                'seller.user',
+                'buyer.user',
+              ],
+            })
+          : null;
 
         const listing = await manager
           .getRepository(SecondaryMarketListing)
@@ -759,7 +793,7 @@ export class TradeService {
         );
 
         if (!trade) {
-          trade = manager.create(Trade, {
+          const created = manager.create(Trade, {
             buyer,
             seller: sellerProfile,
             listingId: listing.id,
@@ -775,7 +809,7 @@ export class TradeService {
             settlementMode: SettlementMode.ON_CHAIN,
             executedAt: new Date(),
           });
-          trade = await manager.save(Trade, trade);
+          trade = await manager.save(Trade, created);
         }
 
         trade.status = TradeStatus.COMPLETED;
@@ -817,7 +851,6 @@ export class TradeService {
       },
     );
 
-    // 🛡️ NOTIFICATION: Inform participants of sync completion
     try {
       if (buyer?.user?.id) {
         await this.notificationOrchestrator.buildAndSave(
@@ -939,7 +972,6 @@ export class TradeService {
       });
     });
 
-    // 🛡️ NOTIFICATION: Inform buyer and seller escrow settlement completed
     try {
       if (tradeResult.buyer?.user?.id) {
         await this.notificationOrchestrator.buildAndSave(
@@ -990,6 +1022,8 @@ export class TradeService {
         { seller: { user: { id: userId } }, status: TradeStatus.LOCKED },
         { buyer: { user: { id: userId } }, status: TradeStatus.PENDING },
         { seller: { user: { id: userId } }, status: TradeStatus.PENDING },
+        { buyer: { user: { id: userId } }, status: TradeStatus.DISPUTED },
+        { seller: { user: { id: userId } }, status: TradeStatus.DISPUTED },
       ],
       relations: [
         'seller',
@@ -1013,17 +1047,15 @@ export class TradeService {
     if (!trade) throw new BadRequestException('Trade record not found');
     if (
       trade.status !== TradeStatus.LOCKED &&
-      trade.status !== TradeStatus.PENDING
+      trade.status !== TradeStatus.PENDING &&
+      trade.status !== TradeStatus.DISPUTED
     )
       throw new BadRequestException(
-        'Only LOCKED or PENDING trades can be disputed.',
+        'Only LOCKED, PENDING, or DISPUTED trades can be disputed.',
       );
     return trade;
   }
 
-  // =========================================================
-  // CANCEL TRADE INTENT & RESTORE LISTING TO ACTIVE
-  // =========================================================
   async cancelTradeIntent(tradeId: string, userId: string) {
     return await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {

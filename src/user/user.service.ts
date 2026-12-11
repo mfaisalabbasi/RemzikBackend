@@ -2,16 +2,20 @@ import {
   Injectable,
   UnauthorizedException,
   BadRequestException,
+  ConflictException,
   InternalServerErrorException,
   Logger,
+  Inject,
+  forwardRef,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { Response } from 'express';
 import * as bcrypt from 'bcrypt';
-import { createHash } from 'node:crypto';
+import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
+import { ethers } from 'ethers';
 
 import { User } from './user.entity';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -26,6 +30,7 @@ import { PartnerService } from '../partner/partner.service';
 import { InvestorService } from '../investor/investor.service';
 import { StorageService } from '../storage/storage.service';
 import { WalletService } from '../wallet/wallet.service';
+import { WalletProvisionService } from '../auth/wallet-provision.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
 @Injectable()
@@ -41,7 +46,38 @@ export class UserService {
     private storageService: StorageService,
     private notificationOrchestrator: NotificationOrchestrator,
     private walletService: WalletService,
+    @Inject(forwardRef(() => WalletProvisionService))
+    private readonly walletProvisionService: WalletProvisionService,
   ) {}
+
+  private buildAuthToken(user: User): string {
+    return this.jwtService.sign({
+      userId: user.id,
+      sub: user.id,
+      role: user.role,
+      isActive: user.isActive,
+    });
+  }
+
+  private setAuthCookie(res: Response, token: string): void {
+    res.cookie('accessToken', token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      path: '/',
+      maxAge: 1000 * 60 * 60 * 24,
+    });
+  }
+
+  private async provisionPrivyWalletSafe(userId: string): Promise<void> {
+    try {
+      await this.walletProvisionService.provisionMobileWallet(userId);
+    } catch (err) {
+      this.logger.warn(
+        `[WalletProvision] Deferred/failed during auth for user ${userId}: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  }
 
   async registerWithKyc(
     dto: RegisterWithKycDto,
@@ -59,7 +95,7 @@ export class UserService {
       where: [{ email }, { phone }],
     });
     if (existing) {
-      throw new BadRequestException('Email or Phone number already exists');
+      throw new ConflictException('Email or Phone number already exists');
     }
 
     let idDocumentUrl: string | null = null;
@@ -121,27 +157,35 @@ export class UserService {
 
           await manager.save(kyc);
 
-          const payload = { sub: savedUser.id, role: savedUser.role };
-          const token = this.jwtService.sign(payload);
-
-          res.cookie('accessToken', token, {
-            httpOnly: true,
-            sameSite: 'lax',
-            secure: process.env.NODE_ENV === 'production',
-          });
+          const token = this.buildAuthToken(savedUser);
+          this.setAuthCookie(res, token);
 
           return {
+            accessToken: token,
             message: 'Account and KYC submitted successfully',
             user: {
               id: savedUser.id,
+              name: savedUser.name,
               email: savedUser.email,
+              phone: savedUser.phone,
               role: savedUser.role,
+              walletAddress: savedUser.walletAddress,
+              isVerified: savedUser.isVerified,
             },
           };
         },
       );
 
       if (savedUserId) {
+        await this.provisionPrivyWalletSafe(savedUserId);
+
+        const refreshedUser = await this.userRepo.findOne({
+          where: { id: savedUserId },
+        });
+        if (refreshedUser?.walletAddress) {
+          result.user.walletAddress = refreshedUser.walletAddress;
+        }
+
         try {
           await this.notificationOrchestrator.buildAndSave(
             savedUserId,
@@ -159,7 +203,7 @@ export class UserService {
       }
 
       return result;
-    } catch (error) {
+    } catch (error: any) {
       console.error('Transaction Failed, cleaning up storage...');
 
       const cleanupTasks: Promise<void>[] = [];
@@ -170,7 +214,15 @@ export class UserService {
 
       await Promise.all(cleanupTasks);
 
-      if (error instanceof BadRequestException) throw error;
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ConflictException
+      ) {
+        throw error;
+      }
+      if (error?.code === '23505') {
+        throw new ConflictException('Email or Phone number already exists');
+      }
       throw new InternalServerErrorException(
         'Registration failed. Storage cleaned up.',
       );
@@ -206,64 +258,85 @@ export class UserService {
       where: [{ email }, { phone }],
     });
     if (existing) {
-      throw new BadRequestException('Email or Phone number already exists');
+      throw new ConflictException('Email or Phone number already exists');
     }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
 
-    const savedUser = await this.dataSource.transaction(async (manager) => {
-      const user = manager.create(User, {
-        ...dto,
-        email,
-        name: dto.name.trim(),
-        phone,
-        password: hashedPassword,
-        role: (dto.role as UserRole) ?? UserRole.INVESTOR,
+    try {
+      const savedUser = await this.dataSource.transaction(async (manager) => {
+        const user = manager.create(User, {
+          ...dto,
+          email,
+          name: dto.name.trim(),
+          phone,
+          password: hashedPassword,
+          role: (dto.role as UserRole) ?? UserRole.INVESTOR,
+        });
+        const saved = await manager.save(user);
+
+        await this.walletService.getOrCreateWallet(saved.id, manager);
+
+        if (saved.role === UserRole.PARTNER) {
+          await this.partnerService.createProfile(
+            saved.id,
+            { companyName: 'Remzik Partner' },
+            manager,
+          );
+        } else if (saved.role === UserRole.INVESTOR) {
+          await this.investorService.createProfile(saved.id, manager);
+        }
+
+        return saved;
       });
-      const saved = await manager.save(user);
 
-      await this.walletService.getOrCreateWallet(saved.id, manager);
+      const token = this.buildAuthToken(savedUser);
+      this.setAuthCookie(res, token);
 
-      if (saved.role === UserRole.PARTNER) {
-        await this.partnerService.createProfile(
-          saved.id,
-          { companyName: 'Remzik Partner' },
-          manager,
+      await this.provisionPrivyWalletSafe(savedUser.id);
+      const refreshedUser = await this.userRepo.findOne({
+        where: { id: savedUser.id },
+      });
+
+      try {
+        await this.notificationOrchestrator.buildAndSave(
+          savedUser.id,
+          'user.registered',
+          {
+            title: 'Welcome to Remzik!',
+            message: 'Your account has been created successfully.',
+            timestamp: new Date(),
+          },
         );
-      } else if (saved.role === UserRole.INVESTOR) {
-        await this.investorService.createProfile(saved.id, manager);
+      } catch (err) {
+        this.logger.error(`Failed to send registration notification: ${err}`);
       }
 
-      return saved;
-    });
-
-    const payload = { sub: savedUser.id, role: savedUser.role };
-    const token = this.jwtService.sign(payload);
-
-    res.cookie('accessToken', token, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-    });
-
-    try {
-      await this.notificationOrchestrator.buildAndSave(
-        savedUser.id,
-        'user.registered',
-        {
-          title: 'Welcome to Remzik!',
-          message: 'Your account has been created successfully.',
-          timestamp: new Date(),
+      return {
+        accessToken: token,
+        message: 'User created successfully',
+        user: {
+          id: savedUser.id,
+          name: savedUser.name,
+          email: savedUser.email,
+          phone: savedUser.phone,
+          role: savedUser.role,
+          walletAddress:
+            refreshedUser?.walletAddress ?? savedUser.walletAddress,
         },
-      );
-    } catch (err) {
-      this.logger.error(`Failed to send registration notification: ${err}`);
+      };
+    } catch (error: any) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ConflictException
+      ) {
+        throw error;
+      }
+      if (error?.code === '23505') {
+        throw new ConflictException('Email or Phone number already exists');
+      }
+      throw new InternalServerErrorException('Registration failed.');
     }
-
-    return {
-      message: 'User created successfully',
-      user: { id: savedUser.id, email: savedUser.email, role: savedUser.role },
-    };
   }
 
   async getMe(userId: string) {
@@ -283,17 +356,40 @@ export class UserService {
       throw new UnauthorizedException('User profile no longer exists');
     }
 
+    if (!ethers.isAddress(walletAddress)) {
+      throw new BadRequestException('Invalid wallet address.');
+    }
+
+    const formattedAddress = ethers.getAddress(walletAddress);
+
     const existingWalletOwner = await this.userRepo.findOne({
-      where: { walletAddress },
+      where: { walletAddress: formattedAddress },
     });
 
     if (existingWalletOwner && existingWalletOwner.id !== userId) {
-      throw new BadRequestException(
+      throw new ConflictException(
         'This wallet address is already linked to another account',
       );
     }
 
-    user.walletAddress = walletAddress;
+    if (
+      user.walletAddress &&
+      ethers.getAddress(user.walletAddress) !== formattedAddress
+    ) {
+      const lockedAddress = ethers.getAddress(user.walletAddress);
+      if (privyUserId) {
+        user.privyUserId = privyUserId;
+        await this.userRepo.save(user);
+      }
+      return {
+        message:
+          'Cryptographic wallet already anchored to profile; preserving active address',
+        walletAddress: lockedAddress,
+        privyUserId: user.privyUserId,
+      };
+    }
+
+    user.walletAddress = formattedAddress;
     if (privyUserId) {
       user.privyUserId = privyUserId;
     }
@@ -308,7 +404,7 @@ export class UserService {
           title: 'Wallet Connected',
           message:
             'Your cryptographic wallet has been successfully anchored to your profile.',
-          walletAddress,
+          walletAddress: formattedAddress,
           timestamp: new Date(),
         },
       );
@@ -339,6 +435,10 @@ export class UserService {
   }
 
   async changePassword(userId: string, dto: ChangePasswordDto): Promise<any> {
+    if (!userId) {
+      throw new UnauthorizedException('Authenticated user not found.');
+    }
+
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new UnauthorizedException('User profile no longer exists');
@@ -347,6 +447,12 @@ export class UserService {
     const isMatch = await bcrypt.compare(dto.oldPassword, user.password);
     if (!isMatch) {
       throw new BadRequestException('Incorrect current password');
+    }
+
+    if (dto.oldPassword === dto.newPassword) {
+      throw new BadRequestException(
+        'New password must be different from the current password',
+      );
     }
 
     user.password = await bcrypt.hash(dto.newPassword, 10);
@@ -385,7 +491,7 @@ export class UserService {
       };
     }
 
-    const resetToken = Math.floor(100000 + Math.random() * 900000).toString();
+    const resetToken = randomInt(100000, 1000000).toString();
     const hashedToken = createHash('sha256').update(resetToken).digest('hex');
 
     user.resetPasswordToken = hashedToken;
@@ -440,7 +546,7 @@ export class UserService {
       } catch (mailErr) {
         this.logger.error(`Failed to dispatch SMTP email: ${mailErr}`);
       }
-    } else {
+    } else if (process.env.NODE_ENV !== 'production') {
       this.logger.warn(
         `[DEVELOPMENT MODE] SMTP credentials not found in env. Raw Reset Code for ${user.email}: ${resetToken}`,
       );
@@ -468,9 +574,16 @@ export class UserService {
       throw new BadRequestException('Invalid email or verification code.');
     }
 
+    const storedToken = user.resetPasswordToken || '';
+    const storedBuf = Buffer.from(storedToken, 'utf8');
+    const candidateBuf = Buffer.from(hashedToken, 'utf8');
+    const tokensMatch =
+      storedBuf.length > 0 &&
+      storedBuf.length === candidateBuf.length &&
+      timingSafeEqual(storedBuf, candidateBuf);
+
     if (
-      !user.resetPasswordToken ||
-      user.resetPasswordToken !== hashedToken ||
+      !tokensMatch ||
       !user.resetPasswordExpires ||
       user.resetPasswordExpires < new Date()
     ) {

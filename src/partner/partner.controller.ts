@@ -5,10 +5,12 @@ import {
   Patch,
   Body,
   Param,
+  Headers,
   Req,
   UseGuards,
   UseInterceptors,
   UploadedFile,
+  UploadedFiles,
 } from '@nestjs/common';
 import { PartnerService } from './partner.service';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
@@ -18,30 +20,45 @@ import { UserRole } from '../user/enums/user-role.enum';
 import { CreatePartnerProfileDto } from './dto/create-partner-profile.dto';
 import { UpdatePartnerCompanyDto } from './dto/update-partner-only.dto';
 import { UpdatePartnerStatusDto } from './dto/update-admin-only.dto';
-import { FileInterceptor } from '@nestjs/platform-express';
-import { FileFieldsInterceptor } from '@nestjs/platform-express';
-import { UploadedFiles } from '@nestjs/common';
+import {
+  FileInterceptor,
+  FileFieldsInterceptor,
+} from '@nestjs/platform-express';
+
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('partners')
 export class PartnerController {
   constructor(private readonly partnerService: PartnerService) {}
 
   @Post('me')
-  @Roles(UserRole.PARTNER)
-  createMyProfile(@Req() req, @Body() dto: CreatePartnerProfileDto) {
-    return this.partnerService.createProfile(req.user.userId, dto);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  createMyProfile(
+    @Req() req,
+    @Body() dto: CreatePartnerProfileDto,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
+    return this.partnerService.createProfile(
+      req.user.userId,
+      dto,
+      undefined,
+      orgId,
+    );
   }
 
   @Get('me')
-  @Roles(UserRole.PARTNER)
-  getMyProfile(@Req() req) {
-    return this.partnerService.getMyProfile(req.user.userId);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  getMyProfile(@Req() req, @Headers('x-organization-id') orgId?: string) {
+    return this.partnerService.getMyProfile(req.user.userId, orgId);
   }
 
   @Patch('me')
-  @Roles(UserRole.PARTNER)
-  updateMyProfile(@Req() req, @Body() dto: UpdatePartnerCompanyDto) {
-    return this.partnerService.updateCompany(req.user.userId, dto);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  updateMyProfile(
+    @Req() req,
+    @Body() dto: UpdatePartnerCompanyDto,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
+    return this.partnerService.updateCompany(req.user.userId, dto, orgId);
   }
 
   @Patch(':id/status')
@@ -50,35 +67,43 @@ export class PartnerController {
     return this.partnerService.updateStatus(id, dto.status);
   }
 
-  // ✅ PROFILE
+  // ✅ PROFILE (Supports both legacy Partner owners and invited Organization members)
   @Get('profile')
-  @Roles(UserRole.PARTNER)
-  getProfile(@Req() req) {
-    return this.partnerService.getProfile(req.user.userId);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  getProfile(@Req() req, @Headers('x-organization-id') orgId?: string) {
+    return this.partnerService.getProfile(req.user.userId, orgId);
   }
 
   @Patch('profile')
-  @Roles(UserRole.PARTNER)
-  updateProfile(@Req() req, @Body() body) {
-    return this.partnerService.updateProfile(req.user.userId, body);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  updateProfile(
+    @Req() req,
+    @Body() body: Record<string, unknown>,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
+    return this.partnerService.updateProfile(req.user.userId, body, orgId);
   }
 
   @Get('profile/stats')
-  @Roles(UserRole.PARTNER)
-  getStats(@Req() req) {
-    return this.partnerService.getProfileStats(req.user.userId);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  getStats(@Req() req, @Headers('x-organization-id') orgId?: string) {
+    return this.partnerService.getProfileStats(req.user.userId, orgId);
   }
 
   // ✅ AVATAR UPLOAD
   @Post('profile/avatar')
-  @Roles(UserRole.PARTNER)
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   @UseInterceptors(FileInterceptor('file'))
-  uploadAvatar(@Req() req, @UploadedFile() file: Express.Multer.File) {
-    return this.partnerService.uploadAvatar(req.user.userId, file);
+  uploadAvatar(
+    @Req() req,
+    @UploadedFile() file: Express.Multer.File,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
+    return this.partnerService.uploadAvatar(req.user.userId, file, orgId);
   }
 
   @Post('verify-business')
-  @Roles(UserRole.PARTNER)
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   @UseInterceptors(
     FileFieldsInterceptor([
       { name: 'crDocument', maxCount: 1 },
@@ -92,20 +117,30 @@ export class PartnerController {
       crDocument?: Express.Multer.File[];
       taxDocument?: Express.Multer.File[];
     },
+    @Headers('x-organization-id') orgId?: string,
   ) {
-    return this.partnerService.uploadBusinessDocs(req.user.userId, files);
+    return this.partnerService.uploadBusinessDocs(
+      req.user.userId,
+      files,
+      orgId,
+    );
   }
 
-  // ✅ NEW: Get verification status for the frontend component
   @Get('business-profile')
-  @Roles(UserRole.PARTNER)
-  async getBusinessProfile(@Req() req) {
-    const profile = await this.partnerService.getMyProfile(req.user.userId);
+  @Roles(UserRole.PARTNER, UserRole.INVESTOR)
+  async getBusinessProfile(
+    @Req() req,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
+    const profile = await this.partnerService.getMyProfile(
+      req.user.userId,
+      orgId,
+    );
     return {
-      status: profile.status,
-      companyName: profile.companyName,
-      hasCr: !!profile.commercialRegistration,
-      hasTax: !!profile.amlPolicy, // mapping tax/aml policy as per your entity
+      status: profile?.status ?? null,
+      companyName: profile?.companyName ?? null,
+      hasCr: Boolean(profile?.commercialRegistration),
+      hasTax: Boolean(profile?.amlPolicy),
     };
   }
 }

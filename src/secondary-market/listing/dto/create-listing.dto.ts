@@ -23,8 +23,9 @@ export class CreateListingDto {
   @IsPositive()
   pricePerUnit: number;
 
+  @IsOptional()
   @IsString()
-  approvalTxHash: string;
+  approvalTxHash?: string;
 
   @IsOptional()
   @IsDateString()

@@ -2,7 +2,6 @@ import {
   Injectable,
   BadRequestException,
   NotFoundException,
-  InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
 import { PartnerService } from 'src/partner/partner.service';
@@ -39,6 +38,14 @@ import { OracleService } from 'src/secondary-market/trade/oracle.service';
 import { Mutex } from 'async-mutex';
 import { RecoveryRequestEntity } from 'src/Recovery/recovery.entity';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+import { Organization } from 'src/organization/entities/organization.entity';
+import { OrganizationMember } from 'src/organization/entities/organization-member.entity';
+import { OrganizationAuditLog } from 'src/organization/entities/audit-log.entity';
+import {
+  OrganizationMemberStatus,
+  OrganizationRole,
+  OrganizationVerificationStatus,
+} from 'src/organization/enums/organization.enums';
 
 @Injectable()
 export class AdminService {
@@ -76,7 +83,95 @@ export class AdminService {
     private readonly recoveryRequestRepo: Repository<RecoveryRequestEntity>,
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
+
   private readonly mutex = new Mutex();
+
+  private async syncLinkedOrganization(
+    manager: EntityManager,
+    partner: PartnerProfile,
+    formattedStatus: string,
+    adminId: string,
+    reason?: string,
+  ): Promise<void> {
+    const orgRepo = manager.getRepository(Organization);
+    const memberRepo = manager.getRepository(OrganizationMember);
+    const orgAuditRepo = manager.getRepository(OrganizationAuditLog);
+
+    let linkedOrg = await orgRepo.findOne({
+      where: { legacyPartnerId: partner.id },
+    });
+
+    if (!linkedOrg && partner.user?.id) {
+      const adminMembership = await memberRepo.findOne({
+        where: {
+          userId: partner.user.id,
+          role: OrganizationRole.ORG_ADMIN,
+          status: OrganizationMemberStatus.ACTIVE,
+        },
+        order: { createdAt: 'ASC' },
+      });
+
+      if (adminMembership) {
+        linkedOrg = await orgRepo.findOne({
+          where: { id: adminMembership.organizationId },
+        });
+      }
+    }
+
+    if (!linkedOrg) {
+      return;
+    }
+
+    const previousStatus = linkedOrg.verificationStatus;
+    let nextVerificationStatus: OrganizationVerificationStatus | null = null;
+
+    if (formattedStatus === PartnerStatus.APPROVED) {
+      nextVerificationStatus = OrganizationVerificationStatus.VERIFIED;
+    } else if (formattedStatus === PartnerStatus.REJECTED) {
+      nextVerificationStatus = OrganizationVerificationStatus.REJECTED;
+    } else if (formattedStatus === PartnerStatus.FROZEN) {
+      nextVerificationStatus = OrganizationVerificationStatus.SUSPENDED;
+    }
+
+    let changed = false;
+    if (!linkedOrg.legacyPartnerId) {
+      linkedOrg.legacyPartnerId = partner.id;
+      changed = true;
+    }
+    if (
+      nextVerificationStatus &&
+      linkedOrg.verificationStatus !== nextVerificationStatus
+    ) {
+      linkedOrg.verificationStatus = nextVerificationStatus;
+      changed = true;
+    }
+
+    if (!changed) {
+      return;
+    }
+
+    await orgRepo.save(linkedOrg);
+
+    const auditEntry = orgAuditRepo.create({
+      organizationId: linkedOrg.id,
+      actorUserId: adminId,
+      actorOrgRole: 'PLATFORM_ADMIN',
+      action:
+        linkedOrg.verificationStatus === OrganizationVerificationStatus.VERIFIED
+          ? 'ORGANIZATION_VERIFIED'
+          : 'ORGANIZATION_VERIFICATION_UPDATED',
+      entityType: 'Organization',
+      entityId: linkedOrg.id,
+      metadata: {
+        partnerId: partner.id,
+        partnerStatus: formattedStatus,
+        previousVerificationStatus: previousStatus,
+        newVerificationStatus: linkedOrg.verificationStatus,
+        reason: reason || null,
+      },
+    });
+    await orgAuditRepo.save(auditEntry);
+  }
 
   async getUrgentQueue(): Promise<UrgentTask[]> {
     const [pendingKyc, pendingPartners, pendingAssets] = await Promise.all([
@@ -115,9 +210,6 @@ export class AdminService {
     return queue.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
 
-  /**
-   * Refined KYC Action
-   */
   async handleKycAction(dto: AdminActionDto, adminId: string) {
     const kyc = await this.kycRepo.findOne({
       where: { id: dto.targetId },
@@ -167,7 +259,6 @@ export class AdminService {
       );
     });
 
-    // 🛡️ NOTIFICATION: Inform user of KYC status update
     if (kyc?.user?.id) {
       try {
         const isApproved = dto.action === AdminAction.APPROVE;
@@ -189,9 +280,6 @@ export class AdminService {
     }
   }
 
-  /**
-   * Refactored: Approve KYC (Investor)
-   */
   async approveKyc(investorProfileId: string, adminId: string) {
     const profile = await this.investorRepo.findOne({
       where: { id: investorProfileId },
@@ -240,7 +328,6 @@ export class AdminService {
       return { success: true };
     });
 
-    // 🛡️ NOTIFICATION: Inform user KYC verified
     try {
       await this.notificationOrchestrator.buildAndSave(
         profile.user.id,
@@ -259,9 +346,6 @@ export class AdminService {
     return result;
   }
 
-  /**
-   * Freeze/Unfreeze Account Safety Switch
-   */
   async toggleAccountFreeze(id: string, reason: string, adminId: string) {
     const profile = await this.investorRepo.findOne({
       where: { id },
@@ -315,7 +399,6 @@ export class AdminService {
       };
     });
 
-    // 🛡️ NOTIFICATION: Inform user account freeze state changed
     try {
       await this.notificationOrchestrator.buildAndSave(
         profile.user.id,
@@ -335,9 +418,6 @@ export class AdminService {
     return result;
   }
 
-  /**
-   * Reject Investor Profile KYC
-   */
   async rejectKyc(investorProfileId: string, reason: string, adminId: string) {
     const profile = await this.investorRepo.findOne({
       where: { id: investorProfileId },
@@ -375,7 +455,6 @@ export class AdminService {
       return { success: true };
     });
 
-    // 🛡️ NOTIFICATION: Inform user KYC rejected
     try {
       await this.notificationOrchestrator.buildAndSave(
         profile.user.id,
@@ -409,6 +488,22 @@ export class AdminService {
         await this.partnerService.reject(dto.targetId, dto.reason);
       }
 
+      if (partner) {
+        const syncedStatus =
+          dto.action === AdminAction.APPROVE
+            ? PartnerStatus.APPROVED
+            : dto.action === AdminAction.REJECT
+              ? PartnerStatus.REJECTED
+              : partner.status;
+        await this.syncLinkedOrganization(
+          manager,
+          partner,
+          syncedStatus,
+          adminId,
+          dto.reason,
+        );
+      }
+
       await this.auditService.log(
         {
           adminId,
@@ -420,7 +515,6 @@ export class AdminService {
       );
     });
 
-    // 🛡️ NOTIFICATION: Inform partner of action result
     if (partner?.user?.id) {
       try {
         const isApproved = dto.action === AdminAction.APPROVE;
@@ -466,7 +560,6 @@ export class AdminService {
       );
     });
 
-    // 🛡️ NOTIFICATION: Inform partner of asset action
     if (asset?.partner?.user?.id) {
       try {
         const isApproved = dto.action === AdminAction.APPROVE;
@@ -661,7 +754,12 @@ export class AdminService {
     return 'CASH';
   }
 
-  async updatePartnerStatus(id: string, status: string, adminId: string) {
+  async updatePartnerStatus(
+    id: string,
+    status: string,
+    adminId: string,
+    reason?: string,
+  ) {
     const partner = await this.partnerRepo.findOne({
       where: { id },
       relations: ['user'],
@@ -685,6 +783,14 @@ export class AdminService {
       partner.status = formattedStatus as PartnerStatus;
       await manager.save(PartnerProfile, partner);
 
+      await this.syncLinkedOrganization(
+        manager,
+        partner,
+        formattedStatus,
+        adminId,
+        reason,
+      );
+
       await this.auditService.log(
         {
           adminId,
@@ -693,7 +799,8 @@ export class AdminService {
               ? AdminAction.APPROVE
               : AdminAction.REJECT,
           targetId: id,
-          reason: `Partner status manually updated to ${formattedStatus}`,
+          reason:
+            reason || `Partner status manually updated to ${formattedStatus}`,
         },
         manager,
       );
@@ -701,7 +808,6 @@ export class AdminService {
       return partner;
     });
 
-    // 🛡️ NOTIFICATION: Inform partner of status change
     try {
       const isApproved = formattedStatus === PartnerStatus.APPROVED;
       await this.notificationOrchestrator.buildAndSave(
@@ -776,7 +882,6 @@ export class AdminService {
       return updated;
     });
 
-    // 🛡️ NOTIFICATION: Inform partner of asset status update
     if (asset?.partner?.user?.id) {
       try {
         const isApproved = status === AssetStatus.APPROVED;
@@ -901,7 +1006,6 @@ export class AdminService {
       return { success: true, isActive: partner.user.isActive };
     });
 
-    // 🛡️ NOTIFICATION: Inform partner freeze state updated
     try {
       await this.notificationOrchestrator.buildAndSave(
         partner.user.id,
@@ -978,12 +1082,6 @@ export class AdminService {
     };
   }
 
-  /**
-   * 🛡️ Upgraded Asset Price Update with mandatory admin audit recording
-   */
-  /**
-   * 🛡️ Upgraded Asset/Product Price Update with mandatory admin audit recording
-   */
   async updateAssetPrice(id: string, newPrice: number, adminId: string) {
     return await this.mutex.runExclusive(async () => {
       const asset = await this.assetRepo.findOne({
@@ -1028,7 +1126,6 @@ export class AdminService {
         },
       );
 
-      // 🛡️ NOTIFICATION: Inform partner of price update
       if (asset?.partner?.user?.id) {
         try {
           await this.notificationOrchestrator.buildAndSave(

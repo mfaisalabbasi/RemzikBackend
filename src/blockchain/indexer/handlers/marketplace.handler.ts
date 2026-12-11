@@ -3,8 +3,7 @@ import { DataSource } from 'typeorm';
 import { SecondaryMarketListing } from '../../../secondary-market/listing/listing.entity';
 import { ListingStatus } from '../../../secondary-market/listing/enums/listing-status.enum';
 import { TradeService } from '../../../secondary-market/trade/trade.service';
-import { OwnershipService } from '../../../ownership/ownership.service';
-import { BlockchainService } from '../../../blockchain/blockchain.service';
+import { InvestorProfile } from '../../../investor/investor.entity';
 
 @Injectable()
 export class MarketplaceHandler {
@@ -13,9 +12,38 @@ export class MarketplaceHandler {
   constructor(
     private readonly dataSource: DataSource,
     private readonly tradeService: TradeService,
-    private readonly ownershipService: OwnershipService,
-    private readonly blockchainService: BlockchainService,
   ) {}
+
+  private async resolveBuyerByAddressOrId(
+    buyerIdentifier: string,
+  ): Promise<InvestorProfile> {
+    const clean = String(buyerIdentifier || '').trim();
+    const investorRepo = this.dataSource.getRepository(InvestorProfile);
+
+    const byWallet = await investorRepo
+      .createQueryBuilder('investor')
+      .innerJoinAndSelect('investor.user', 'user')
+      .where('LOWER(user.walletAddress) = LOWER(:wallet)', { wallet: clean })
+      .getOne();
+
+    if (byWallet) {
+      return byWallet;
+    }
+
+    const byUserId = await investorRepo
+      .createQueryBuilder('investor')
+      .innerJoinAndSelect('investor.user', 'user')
+      .where('user.id = :userId', { userId: clean })
+      .getOne();
+
+    if (byUserId) {
+      return byUserId;
+    }
+
+    throw new Error(
+      `Buyer investor profile not found for wallet or user ID: ${buyerIdentifier}`,
+    );
+  }
 
   async handleListingCreated(
     listingId: string,
@@ -29,7 +57,7 @@ export class MarketplaceHandler {
     );
 
     const listingRepo = this.dataSource.getRepository(SecondaryMarketListing);
-    let listing = await listingRepo.findOne({ where: { id: listingId } });
+    const listing = await listingRepo.findOne({ where: { id: listingId } });
 
     if (!listing) {
       this.logger.warn(
@@ -80,8 +108,7 @@ export class MarketplaceHandler {
     );
 
     try {
-      const buyerProfile =
-        await this.ownershipService.getInvestorByUserId(buyer);
+      const buyerProfile = await this.resolveBuyerByAddressOrId(buyer);
       await this.tradeService.syncOnChainTrade(listingId, buyerProfile, txHash);
 
       this.logger.log(
@@ -107,8 +134,7 @@ export class MarketplaceHandler {
     );
 
     try {
-      const buyerProfile =
-        await this.ownershipService.getInvestorByUserId(buyer);
+      const buyerProfile = await this.resolveBuyerByAddressOrId(buyer);
       await this.tradeService.syncOnChainTrade(listingId, buyerProfile, txHash);
 
       this.logger.log(

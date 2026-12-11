@@ -1,4 +1,3 @@
-// src/recovery/recovery.controller.ts
 import {
   Controller,
   Post,
@@ -42,7 +41,7 @@ export class RecoveryController {
       ],
       {
         storage: memoryStorage(),
-        limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
+        limits: { fileSize: 5 * 1024 * 1024 },
       },
     ),
   )
@@ -91,7 +90,6 @@ export class RecoveryController {
     return this.recoveryService.getRequestsByUser(userId);
   }
 
-  // Added endpoint for admin dashboard to list all global recovery requests
   @Get('admin/all')
   @Roles(UserRole.ADMIN)
   async getAllRecoveriesForAdmin() {
@@ -102,12 +100,12 @@ export class RecoveryController {
   @Roles(UserRole.ADMIN)
   async approveRecovery(
     @Param('id') id: string,
-    @Body() body: { tokenAddress: string; amount: string },
+    @Body() body?: { tokenAddress?: string; amount?: string },
   ) {
     return this.recoveryService.approveAndExecute(
       id,
-      body.tokenAddress || '0x_default_token',
-      body.amount || '0',
+      body?.tokenAddress || '0x_default_token',
+      body?.amount || '0',
     );
   }
 }

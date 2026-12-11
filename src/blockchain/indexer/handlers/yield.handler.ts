@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Distribution } from '../../../distribution/distribution.entity';
 import { PayoutStatus } from '../../../distribution/enums/payout-status.enum';
-import { ethers } from 'ethers'; // 👈 Used for decoding bytes32 batch IDs emitted by Solidity
+import { ethers } from 'ethers';
 
 @Injectable()
 export class YieldHandler {
@@ -10,10 +10,6 @@ export class YieldHandler {
 
   constructor(private readonly dataSource: DataSource) {}
 
-  /**
-   * 🛡️ Safely decodes a Solidity bytes32 hex string back into a plaintext batch ID,
-   * falling back cleanly if it's already a plain string.
-   */
   private safeDecodeBatchId(rawBatchId: string): string {
     try {
       if (
@@ -21,10 +17,10 @@ export class YieldHandler {
         rawBatchId.startsWith('0x') &&
         rawBatchId.length === 66
       ) {
-        return ethers.decodeBytes32String(rawBatchId).replace(/\u0000/g, ''); // Trim padding null bytes
+        return ethers.decodeBytes32String(rawBatchId).replace(/\u0000/g, '');
       }
-    } catch (e) {
-      // Fallback if already a regular string
+    } catch {
+      // Fallback if already a plain string or keccak256 hash
     }
     return rawBatchId;
   }
@@ -55,29 +51,31 @@ export class YieldHandler {
         return;
       }
 
-      // 🛡️ Idempotency check: If already marked PAID, skip redundant execution
-      if (distributions[0].status === PayoutStatus.PAID) {
+      let updatedCount = 0;
+      for (const dist of distributions) {
+        if (
+          dist.distributionMode === 'OFF_CHAIN' &&
+          dist.status !== PayoutStatus.PAID
+        ) {
+          dist.status = PayoutStatus.PAID;
+          await manager.save(dist);
+          updatedCount++;
+        }
+      }
+
+      if (updatedCount === 0) {
         this.logger.log(
-          `ℹ️ Batch ${cleanBatchId} already reconciled on-chain. Skipping duplicate execution.`,
+          `ℹ️ Batch ${cleanBatchId} off-chain rows already reconciled. Skipping duplicate execution.`,
         );
         return;
       }
 
-      // Update all associated payouts in this batch to PAID
-      for (const dist of distributions) {
-        if (dist.distributionMode === 'OFF_CHAIN') {
-          dist.status = PayoutStatus.PAID;
-          await manager.save(dist);
-        }
-      }
-
       this.logger.log(
-        `✅ Successfully reconciled ${distributions.length} payout records for batch ${cleanBatchId} with on-chain tx: ${data.txHash}`,
+        `✅ Successfully reconciled ${updatedCount} payout records for batch ${cleanBatchId} with on-chain tx: ${data.txHash}`,
       );
     });
   }
 
-  // ✅ Handler for Merkle-backed batch recording events emitted by YieldNotary
   async handleYieldBatchMerkleRecorded(data: {
     batchId: string;
     propertyAddress: string;
@@ -106,22 +104,17 @@ export class YieldHandler {
       }
 
       for (const dist of distributions) {
-        if (
-          dist.distributionMode === 'ON_CHAIN' &&
-          dist.status === PayoutStatus.PENDING
-        ) {
-          // Keep status PENDING to allow trustless user-initiated claims via Merkle proof
+        if (dist.distributionMode === 'ON_CHAIN') {
           await manager.save(dist);
         }
       }
 
       this.logger.log(
-        `✅ Merkle batch ${cleanBatchId} successfully indexed and anchored on-chain.`,
+        `✅ Merkle batch ${cleanBatchId} indexed and verified on-chain.`,
       );
     });
   }
 
-  // ✅ Handler for individual trustless claims made by users on-chain
   async handleYieldClaimed(data: {
     batchId: string;
     account: string;
@@ -153,7 +146,6 @@ export class YieldHandler {
         return;
       }
 
-      // 🛡️ Idempotency guard: Prevent duplicate updates if already marked PAID
       if (distribution.status === PayoutStatus.PAID) {
         this.logger.log(
           `ℹ️ Claim for account ${data.account} in batch ${cleanBatchId} is already marked as PAID. Skipping duplicate.`,

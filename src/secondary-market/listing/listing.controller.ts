@@ -12,36 +12,38 @@ import { ListingService } from './listing.service';
 import { CreateListingDto } from './dto/create-listing.dto';
 import { CurrentUser } from 'src/auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
+import { RolesGuard } from 'src/auth/guards/roles.guard';
+import { Roles } from 'src/auth/decorators/roles.decorator';
+import { KycGuard } from 'src/auth/guards/kyc.guard';
+import { UserRole } from 'src/user/enums/user-role.enum';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('secondary-market/listings')
 export class ListingController {
   constructor(private readonly listingService: ListingService) {}
 
-  /**
-   * PHASE 1: Prepare Listing
-   * Creates a 'PENDING' record and returns a listingId.
-   */
   @Post('prepare')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async prepare(
     @CurrentUser('userId') userId: string,
     @Body() dto: CreateListingDto,
   ) {
     if (!userId) throw new BadRequestException('User session required');
-    const listingId = await this.listingService.prepareListing(userId, dto);
-    return { listingId };
+    return await this.listingService.prepareListing(userId, dto);
   }
 
-  /**
-   * PHASE 2: Confirm Listing
-   * Validates on-chain reality, records txHash, and moves record to 'ACTIVE'.
-   */
   @Post('confirm')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async confirm(
+    @CurrentUser('userId') userId: string,
     @Body('listingId') listingId: string,
     @Body('txHash') txHash?: string,
   ) {
-    return await this.listingService.confirmListing(listingId, txHash);
+    if (!userId) throw new BadRequestException('User session required');
+    if (!listingId) throw new BadRequestException('listingId is required');
+    return await this.listingService.confirmListing(listingId, userId, txHash);
   }
 
   @Get('asset/:assetId')
@@ -50,6 +52,7 @@ export class ListingController {
   }
 
   @Get('my-listings')
+  @Roles(UserRole.INVESTOR)
   async getMyListings(@CurrentUser('userId') userId: string) {
     return this.listingService.getListingsBySeller(userId);
   }
@@ -65,6 +68,8 @@ export class ListingController {
   }
 
   @Delete(':id')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async cancel(
     @CurrentUser('userId') userId: string,
     @Param('id') listingId: string,

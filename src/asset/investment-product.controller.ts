@@ -7,10 +7,13 @@ import {
   Patch,
   Post,
   Req,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
+import { KycGuard } from 'src/auth/guards/kyc.guard';
+import { VerifiedPartnerOnboardingGuard } from './guards/verified-partner-onboarding.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
 import { UserRole } from 'src/user/enums/user-role.enum';
 import { InvestmentProductService } from './investment-product.service';
@@ -30,7 +33,16 @@ export class InvestmentProductController {
     return typeof raw === 'string' ? raw.trim() || undefined : undefined;
   }
 
+  private extractUserId(req: any): string {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    if (!userId) {
+      throw new UnauthorizedException('Authenticated user not found.');
+    }
+    return userId;
+  }
+
   @Post('assets/:assetId/products')
+  @UseGuards(KycGuard, VerifiedPartnerOnboardingGuard)
   @Roles(UserRole.PARTNER)
   createProduct(
     @Req() req,
@@ -38,7 +50,7 @@ export class InvestmentProductController {
     @Param('assetId') assetId: string,
     @Body() dto: CreateInvestmentProductDto,
   ) {
-    const userId = req.user.userId || req.user.id;
+    const userId = this.extractUserId(req);
     return this.productService.createProductForAsset(
       userId,
       assetId,
@@ -53,7 +65,7 @@ export class InvestmentProductController {
     @Req() req,
     @Headers() headers: Record<string, string | string[] | undefined>,
   ) {
-    const userId = req.user.userId || req.user.id;
+    const userId = this.extractUserId(req);
     return this.productService.getPartnerProducts(
       userId,
       this.extractOrgId(headers),
@@ -61,8 +73,19 @@ export class InvestmentProductController {
   }
 
   @Get('assets/:assetId/products')
-  getProductsByAsset(@Param('assetId') assetId: string) {
-    return this.productService.getProductsByAsset(assetId);
+  getProductsByAsset(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Param('assetId') assetId: string,
+  ) {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const isAdmin = req.user?.role === UserRole.ADMIN;
+    return this.productService.getProductsByAsset(
+      assetId,
+      userId,
+      isAdmin,
+      this.extractOrgId(headers),
+    );
   }
 
   @Patch('products/:productId/reviews')
@@ -73,7 +96,7 @@ export class InvestmentProductController {
     @Param('productId') productId: string,
     @Body() dto: UpdateProductReviewDto,
   ) {
-    const actorUserId = req.user?.userId || req.user?.id;
+    const actorUserId = this.extractUserId(req);
     return this.productService.updateProductReviews(
       productId,
       dto,

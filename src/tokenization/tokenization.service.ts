@@ -21,13 +21,21 @@ import { BlockchainService } from '../blockchain/blockchain.service';
 import { ConfigService } from '@nestjs/config';
 import { OracleService } from 'src/secondary-market/trade/oracle.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+import { OrganizationAuditService } from 'src/organization/audit.service';
+import { OrganizationService } from 'src/organization/organization.service';
+
+export interface TokenizationContext {
+  actorUserId?: string;
+  requestedOrgId?: string;
+  idempotencyKey?: string;
+}
 
 @Injectable()
 export class TokenizationService {
   private readonly logger = new Logger(TokenizationService.name);
   private readonly tokenizationMutex = new Mutex();
+  private readonly completedIdempotencyResults = new Map<string, any>();
 
-  // Helper to force a pause for Hardhat automining state propagation
   private delay = (ms: number) =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -42,11 +50,34 @@ export class TokenizationService {
     private readonly configService: ConfigService,
     private readonly oracleService: OracleService,
     private readonly notificationOrchestrator: NotificationOrchestrator,
+    private readonly orgService: OrganizationService,
+    private readonly auditService: OrganizationAuditService,
   ) {}
 
-  async tokenizeProduct(productId: string, dto: CreateTokenizationDto) {
+  async tokenizeProduct(
+    productId: string,
+    dto: CreateTokenizationDto,
+    context?: TokenizationContext,
+  ) {
+    const idempotencyScopedKey = context?.idempotencyKey
+      ? `${productId}:${context.idempotencyKey}`
+      : null;
+
+    if (
+      idempotencyScopedKey &&
+      this.completedIdempotencyResults.has(idempotencyScopedKey)
+    ) {
+      return this.completedIdempotencyResults.get(idempotencyScopedKey);
+    }
+
     return await this.tokenizationMutex.runExclusive(async () => {
-      // 1. Fetch product, underlying asset, and partner
+      if (
+        idempotencyScopedKey &&
+        this.completedIdempotencyResults.has(idempotencyScopedKey)
+      ) {
+        return this.completedIdempotencyResults.get(idempotencyScopedKey);
+      }
+
       const product = await this.productRepo.findOne({
         where: { id: productId },
         relations: ['asset', 'partner', 'partner.user'],
@@ -54,11 +85,6 @@ export class TokenizationService {
 
       if (!product) {
         throw new NotFoundException('Investment product not found.');
-      }
-      if (product.tokenAddress) {
-        throw new BadRequestException(
-          'This investment product is already tokenized.',
-        );
       }
 
       const asset = product.asset;
@@ -68,7 +94,27 @@ export class TokenizationService {
         );
       }
 
-      // 2. Enforce Multi-Gate Compliance: Asset -> Legal -> Islamic Finance (Shariah)
+      if (product.tokenAddress) {
+        const existingResult = {
+          success: true,
+          idempotentReplay: true,
+          productId: product.id,
+          assetId: asset.id,
+          tokenAddress: product.tokenAddress,
+          treasuryAddress: product.treasuryAddress,
+          governanceAddress: product.governanceAddress,
+          offeringStatus: product.offeringStatus,
+          message: 'Investment product is already tokenized.',
+        };
+        if (idempotencyScopedKey) {
+          this.completedIdempotencyResults.set(
+            idempotencyScopedKey,
+            existingResult,
+          );
+        }
+        return existingResult;
+      }
+
       if (asset.status !== AssetStatus.APPROVED) {
         throw new BadRequestException(
           'Physical asset must be APPROVED before tokenization.',
@@ -130,7 +176,6 @@ export class TokenizationService {
         BigInt(10) ** BigInt(18)
       ).toString();
 
-      // 3. BLOCKCHAIN DEPLOYMENT (Dynamically provisions Token, Vault Proxy, Governance, & Atomically Mints Supply)
       const { tokenAddress, treasuryAddress, governanceAddress } =
         await this.blockchainService.deployAssetContract(
           product.productName,
@@ -138,7 +183,7 @@ export class TokenizationService {
           totalSharesWei,
           product.metadataHash || 'ipfs://metadata-hash',
           registryAddress,
-          asset.id, // Pass asset.id as propertyId so the factory binds the vault proxy
+          asset.id,
         );
 
       if (!tokenAddress || !governanceAddress || !treasuryAddress) {
@@ -147,7 +192,6 @@ export class TokenizationService {
         );
       }
 
-      // 🛡️ COMPLIANCE GUARD: Ensure the dynamic vault proxy is whitelisted on the identity registry
       try {
         await this.blockchainService.ensureWalletWhitelisted(treasuryAddress);
       } catch (err: any) {
@@ -156,9 +200,18 @@ export class TokenizationService {
         );
       }
 
-      // 4. ATOMIC DB TRANSACTION (Store AssetToken & update InvestmentProduct tranche addresses)
       const savedProduct = await this.productRepo.manager.transaction(
         async (manager) => {
+          const lockedProduct = await manager
+            .createQueryBuilder(InvestmentProduct, 'p')
+            .setLock('pessimistic_write')
+            .where('p.id = :id', { id: product.id })
+            .getOne();
+
+          if (lockedProduct?.tokenAddress) {
+            return lockedProduct;
+          }
+
           const token = manager.create(AssetToken, {
             asset,
             product,
@@ -181,7 +234,34 @@ export class TokenizationService {
         },
       );
 
-      // 5. GOVERNANCE: ARM THE ORACLE
+      const orgId = asset.organizationId || context?.requestedOrgId || null;
+      const effectiveActorId =
+        context?.actorUserId || product.partner?.user?.id || null;
+      if (orgId && effectiveActorId) {
+        const membership = context?.actorUserId
+          ? await this.orgService.getActiveMembershipForUser(
+              context.actorUserId,
+              orgId,
+            )
+          : null;
+        await this.auditService.record({
+          organizationId: orgId,
+          actorUserId: effectiveActorId,
+          actorOrgRole: membership?.membership.role ?? null,
+          action: 'PRODUCT_TOKENIZED',
+          entityType: 'InvestmentProduct',
+          entityId: savedProduct.id,
+          metadata: {
+            assetId: asset.id,
+            tokenAddress: savedProduct.tokenAddress,
+            treasuryAddress: savedProduct.treasuryAddress,
+            governanceAddress: savedProduct.governanceAddress,
+            totalShares: sharesCount,
+            sharePrice,
+          },
+        });
+      }
+
       try {
         await this.delay(1000);
         await this.oracleService.syncAssetPriceToOracle(asset.id);
@@ -189,7 +269,6 @@ export class TokenizationService {
         this.logger.error(`Oracle sync failed: ${error.message}`);
       }
 
-      // 🛡️ NOTIFICATION: Inform partner product tranche is successfully tokenized
       try {
         const partnerUserId = product.partner?.user?.id;
         if (partnerUserId) {
@@ -212,7 +291,7 @@ export class TokenizationService {
         );
       }
 
-      return {
+      const result = {
         success: true,
         productId: savedProduct.id,
         assetId: asset.id,
@@ -223,14 +302,20 @@ export class TokenizationService {
         message:
           'Tokenization complete. Pod deployed, vault atomically funded, and Oracle synced.',
       };
+
+      if (idempotencyScopedKey) {
+        this.completedIdempotencyResults.set(idempotencyScopedKey, result);
+      }
+
+      return result;
     });
   }
 
-  /**
-   * Tranche-based tokenization entry point:
-   * Requires at least one structured InvestmentProduct tranche on `assetId`.
-   */
-  async tokenizeAsset(assetId: string, dto: CreateTokenizationDto) {
+  async tokenizeAsset(
+    assetId: string,
+    dto: CreateTokenizationDto,
+    context?: TokenizationContext,
+  ) {
     const linkedProducts = await this.productRepo.find({
       where: { asset: { id: assetId } },
       order: { createdAt: 'ASC' },
@@ -244,6 +329,6 @@ export class TokenizationService {
 
     const targetProduct =
       linkedProducts.find((p) => !p.tokenAddress) || linkedProducts[0];
-    return this.tokenizeProduct(targetProduct.id, dto);
+    return this.tokenizeProduct(targetProduct.id, dto, context);
   }
 }

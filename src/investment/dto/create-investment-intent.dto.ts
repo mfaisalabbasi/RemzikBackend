@@ -1,4 +1,3 @@
-// create-investment-intent.dto.ts
 import {
   IsEnum,
   IsEthereumAddress,
@@ -26,7 +25,7 @@ export class CreateInvestmentIntentDto {
   @IsEnum(SettlementMode)
   settlementMode!: SettlementMode;
 
+  @IsOptional()
   @IsEthereumAddress()
-  @IsNotEmpty()
-  walletAddress!: string;
+  walletAddress?: string;
 }

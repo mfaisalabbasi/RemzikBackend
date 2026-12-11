@@ -1,4 +1,12 @@
-import { Controller, Post, Param, Body, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Headers,
+  Param,
+  Post,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { TokenizationService } from './tokenization.service';
 import { CreateTokenizationDto } from './dto/create-tokenization.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt.gaurd';
@@ -11,21 +19,48 @@ import { UserRole } from '../user/enums/user-role.enum';
 export class TokenizationController {
   constructor(private readonly service: TokenizationService) {}
 
+  private extractHeader(
+    headers: Record<string, string | string[] | undefined> | undefined,
+    key: string,
+  ): string | undefined {
+    const raw = headers?.[key.toLowerCase()];
+    if (Array.isArray(raw)) return raw[0]?.trim() || undefined;
+    return typeof raw === 'string' ? raw.trim() || undefined : undefined;
+  }
+
   @Post('products/:productId')
   @Roles(UserRole.ADMIN)
   tokenizeProduct(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('productId') productId: string,
     @Body() dto: CreateTokenizationDto,
   ) {
-    return this.service.tokenizeProduct(productId, dto);
+    const actorUserId = req.user?.userId || req.user?.id;
+    const requestedOrgId = this.extractHeader(headers, 'x-organization-id');
+    const idempotencyKey = this.extractHeader(headers, 'x-idempotency-key');
+    return this.service.tokenizeProduct(productId, dto, {
+      actorUserId,
+      requestedOrgId,
+      idempotencyKey,
+    });
   }
 
   @Post(':assetId')
   @Roles(UserRole.ADMIN)
   tokenize(
+    @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('assetId') assetId: string,
     @Body() dto: CreateTokenizationDto,
   ) {
-    return this.service.tokenizeAsset(assetId, dto);
+    const actorUserId = req.user?.userId || req.user?.id;
+    const requestedOrgId = this.extractHeader(headers, 'x-organization-id');
+    const idempotencyKey = this.extractHeader(headers, 'x-idempotency-key');
+    return this.service.tokenizeAsset(assetId, dto, {
+      actorUserId,
+      requestedOrgId,
+      idempotencyKey,
+    });
   }
 }

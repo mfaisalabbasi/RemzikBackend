@@ -41,9 +41,6 @@ export class InvestmentService implements OnModuleInit {
   private readonly logger = new Logger(InvestmentService.name);
   private readonly provider: ethers.JsonRpcProvider;
 
-  /**
-   * TreasuryVault interface.
-   */
   private readonly vaultInterface = new ethers.Interface([
     'function deposit(address stablecoin,uint256 amount)',
     'event StablecoinDeposited(' +
@@ -55,9 +52,6 @@ export class InvestmentService implements OnModuleInit {
       ')',
   ]);
 
-  /**
-   * ERC20 interface.
-   */
   private readonly erc20Interface = new ethers.Interface([
     'event Transfer(' +
       'address indexed from,' +
@@ -165,12 +159,8 @@ export class InvestmentService implements OnModuleInit {
       qb.andWhere('token.productId = :productId', { productId });
     }
 
-    return qb.getOne();
+    return qb.orderBy('token.createdAt', 'DESC').getOne();
   }
-
-  // =========================================================
-  // BASIC QUERY
-  // =========================================================
 
   async getById(id: string): Promise<Investment | null> {
     return this.investmentRepo.findOne({
@@ -198,10 +188,51 @@ export class InvestmentService implements OnModuleInit {
       dto.transactionId ||
       `OFFCHAIN-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
+    // Idempotency replay guard using transactionId stored in txHash/failureReason or jobId
+    const existingByTxId = await this.investmentRepo.findOne({
+      where: { txHash: transactionId },
+      relations: ['investor', 'investor.user'],
+    });
+
+    if (existingByTxId) {
+      if (existingByTxId.investor?.user?.id !== userId) {
+        throw new ConflictException(
+          'Transaction ID is already associated with another account.',
+        );
+      }
+      return existingByTxId;
+    }
+
     const savedInvestment = await this.investmentRepo.manager.transaction(
       async (manager) => {
-        const availableBalance =
-          await this.walletService.getAvailableBalance(userId);
+        const rechecked = await manager.findOne(Investment, {
+          where: { txHash: transactionId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (rechecked) {
+          const withOwner = await manager.findOne(Investment, {
+            where: { id: rechecked.id },
+            relations: ['investor', 'investor.user'],
+          });
+
+          if (
+            withOwner?.investor?.user?.id &&
+            withOwner.investor.user.id !== userId
+          ) {
+            throw new ConflictException(
+              'Transaction ID is already associated with another account.',
+            );
+          }
+
+          return withOwner || rechecked;
+        }
+
+        const wallet = await this.walletService.getOrCreateWallet(
+          userId,
+          manager,
+        );
+        const availableBalance = Number(wallet.availableBalance);
 
         if (availableBalance < Number(dto.amount)) {
           throw new BadRequestException('Insufficient balance.');
@@ -286,7 +317,6 @@ export class InvestmentService implements OnModuleInit {
           throw new BadRequestException('Not enough shares available.');
         }
 
-        // Reserve shares upfront while PENDING; restored only if this investment transitions to FAILED
         token.availableShares = Number(token.availableShares) - shares;
         await manager.save(AssetToken, token);
 
@@ -301,6 +331,7 @@ export class InvestmentService implements OnModuleInit {
           unitPriceAtPurchase: sharePrice,
           status: InvestmentStatus.PENDING,
           settlementMode: SettlementMode.OFF_CHAIN,
+          txHash: transactionId,
           expectedTokenAddress: targetProduct?.tokenAddress || null,
           expectedVaultAddress: targetProduct?.treasuryAddress || null,
         } as any);
@@ -323,7 +354,6 @@ export class InvestmentService implements OnModuleInit {
         return saved;
       },
     );
-
     try {
       const fullSaved = await this.investmentRepo.findOne({
         where: { id: savedInvestment.id },
@@ -372,7 +402,11 @@ export class InvestmentService implements OnModuleInit {
           lock: { mode: 'pessimistic_write' },
         });
 
-        if (!investment || investment.status === InvestmentStatus.CONFIRMED) {
+        if (
+          !investment ||
+          investment.status === InvestmentStatus.CONFIRMED ||
+          investment.status === InvestmentStatus.FAILED
+        ) {
           return null;
         }
 
@@ -388,9 +422,32 @@ export class InvestmentService implements OnModuleInit {
           ],
         });
 
-        if (!fullInvestment) return null;
+        if (
+          !fullInvestment ||
+          !fullInvestment.asset ||
+          !fullInvestment.investor?.user?.id ||
+          !fullInvestment.asset.partner?.user?.id
+        ) {
+          return null;
+        }
 
         const asset = fullInvestment.asset;
+        const targetProduct = this.resolveTargetProduct(
+          asset,
+          fullInvestment.expectedTokenAddress,
+          (fullInvestment as any).productId,
+        );
+
+        const token = await this.findLockedTrancheToken(
+          manager,
+          asset.id,
+          targetProduct?.id ?? (fullInvestment as any).productId,
+        );
+
+        if (token) {
+          await manager.save(AssetToken, token);
+        }
+
         await this.walletService.transfer(
           fullInvestment.investor.user.id,
           asset.partner.user.id,
@@ -398,12 +455,6 @@ export class InvestmentService implements OnModuleInit {
           LedgerSource.ASSET_INVESTMENT,
           `Investment Finalized: ${asset.title}`,
           manager,
-        );
-
-        const targetProduct = this.resolveTargetProduct(
-          asset,
-          fullInvestment.expectedTokenAddress,
-          (fullInvestment as any).productId,
         );
 
         const existingOwnership = await manager.findOne(Ownership, {
@@ -452,7 +503,7 @@ export class InvestmentService implements OnModuleInit {
         ],
       });
 
-      if (reloaded && reloaded.asset) {
+      if (reloaded && reloaded.asset && reloaded.investor?.user?.id) {
         await this.notificationOrchestrator.buildAndSave(
           reloaded.investor.user.id,
           'investment.created',
@@ -659,7 +710,6 @@ export class InvestmentService implements OnModuleInit {
 
       const chainId = this.getBlockchainChainId();
 
-      // Reserve shares upfront while PENDING; restored if intent expires/fails before confirmation
       token.availableShares = Number(token.availableShares) - preciseShares;
       await queryRunner.manager.save(AssetToken, token);
 
@@ -813,7 +863,6 @@ export class InvestmentService implements OnModuleInit {
     }
 
     if (investment.status === InvestmentStatus.FAILED) {
-      // Allow late tx verification if the investment timed out earlier and hasn't been bound to another tx
       if (!investment.txHash) {
         await this.investmentRepo.manager.transaction(async (manager) => {
           const locked = await manager.findOne(Investment, {
@@ -929,10 +978,6 @@ export class InvestmentService implements OnModuleInit {
     };
   }
 
-  // =========================================================
-  // STALE PENDING EXPIRY / TIMEOUT RECOVERY
-  // =========================================================
-
   async expireStalePendingInvestments(maxAgeMinutes?: number): Promise<number> {
     const ttlMinutes =
       maxAgeMinutes ??
@@ -962,10 +1007,6 @@ export class InvestmentService implements OnModuleInit {
 
     return expiredCount;
   }
-
-  // =========================================================
-  // BLOCKCHAIN VERIFICATION
-  // =========================================================
 
   async verifyOnChainInvestment(investmentId: string, txHash: string) {
     const investment = await this.investmentRepo.findOne({
@@ -1344,10 +1385,6 @@ export class InvestmentService implements OnModuleInit {
     };
   }
 
-  // =========================================================
-  // FINALIZE
-  // =========================================================
-
   private async finalizeVerifiedInvestment(
     investmentId: string,
     txHash: string,
@@ -1385,7 +1422,6 @@ export class InvestmentService implements OnModuleInit {
         throw new NotFoundException('Investment relations are missing.');
       }
 
-      // Lock ONLY the Asset row (no `relations` so PostgreSQL does not emit `FOR UPDATE` over a LEFT JOIN)
       const asset = await manager.findOne(Asset, {
         where: {
           id: fullInvestment.asset.id,
@@ -1407,8 +1443,6 @@ export class InvestmentService implements OnModuleInit {
         (fullInvestment as any).productId,
       );
 
-      // If this investment previously timed out (FAILED), its shares were restored,
-      // so re-reserve only if sufficient shares are currently available.
       if (investment.status === InvestmentStatus.FAILED) {
         const token = await this.findLockedTrancheToken(
           manager,
@@ -1472,10 +1506,6 @@ export class InvestmentService implements OnModuleInit {
       return true;
     });
   }
-
-  // =========================================================
-  // FAILURE
-  // =========================================================
 
   async failUserInvestment(
     userId: string,
@@ -1543,7 +1573,6 @@ export class InvestmentService implements OnModuleInit {
         return;
       }
 
-      // Never fail/restore an already confirmed investment or double-restore an already failed one
       if (
         investment.status === InvestmentStatus.CONFIRMED ||
         investment.status === InvestmentStatus.FAILED
@@ -1604,10 +1633,6 @@ export class InvestmentService implements OnModuleInit {
     }
   }
 
-  // =========================================================
-  // ADMIN CONFIRM
-  // =========================================================
-
   async confirmInvestment(id: string): Promise<Investment> {
     const investment = await this.investmentRepo.findOne({
       where: {
@@ -1635,10 +1660,6 @@ export class InvestmentService implements OnModuleInit {
 
     return investment;
   }
-
-  // =========================================================
-  // MY INVESTMENTS
-  // =========================================================
 
   async getMyInvestments(userId: string): Promise<any[]> {
     const investments = await this.investmentRepo.find({
@@ -1753,10 +1774,6 @@ export class InvestmentService implements OnModuleInit {
     );
   }
 
-  // =========================================================
-  // USER INVESTMENTS
-  // =========================================================
-
   async getByUser(userId: string): Promise<Investment[]> {
     return this.investmentRepo.find({
       where: {
@@ -1769,10 +1786,6 @@ export class InvestmentService implements OnModuleInit {
       relations: ['investor', 'asset'],
     });
   }
-
-  // =========================================================
-  // LIVE STATUS
-  // =========================================================
 
   async getLiveStatus(id: string, userId: string) {
     const investment = await this.investmentRepo.findOne({
@@ -1801,10 +1814,6 @@ export class InvestmentService implements OnModuleInit {
       confirmedAt: (investment as any).confirmedAt || null,
     };
   }
-
-  // =========================================================
-  // STATISTICS
-  // =========================================================
 
   async getTotalByAsset(assetId: string): Promise<number> {
     const result = await this.investmentRepo
@@ -1844,10 +1853,6 @@ export class InvestmentService implements OnModuleInit {
 
     return parseInt(result?.c || '0', 10);
   }
-
-  // =========================================================
-  // LEGACY SERVER-SIDE BLOCKCHAIN FLOW
-  // =========================================================
 
   async executeBlockchainTransfer(investmentId: string): Promise<string> {
     const investment = await this.investmentRepo.findOne({
@@ -1927,10 +1932,6 @@ export class InvestmentService implements OnModuleInit {
     return txHash;
   }
 
-  // =========================================================
-  // HELPERS
-  // =========================================================
-
   private calculateShares(amount: number, sharePrice: number): number {
     const raw = amount / sharePrice;
     const shares = Math.round(raw * 10000) / 10000;
@@ -1952,10 +1953,6 @@ export class InvestmentService implements OnModuleInit {
 
     return chainId;
   }
-
-  // =========================================================
-  // VAULT EVENT
-  // =========================================================
 
   private findStablecoinDepositedEvent(
     receipt: ethers.TransactionReceipt,
@@ -1982,10 +1979,6 @@ export class InvestmentService implements OnModuleInit {
 
     return null;
   }
-
-  // =========================================================
-  // ERC20 TRANSFER
-  // =========================================================
 
   private findERC20Transfer(
     receipt: ethers.TransactionReceipt,

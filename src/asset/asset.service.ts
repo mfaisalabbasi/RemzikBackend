@@ -137,6 +137,18 @@ export class AssetService {
     };
   }
 
+  private async resolveActorOrgRole(
+    actorUserId?: string,
+    orgId?: string | null,
+  ): Promise<OrganizationRole | null> {
+    if (!actorUserId || !orgId) return null;
+    const membership = await this.orgService.getActiveMembershipForUser(
+      actorUserId,
+      orgId,
+    );
+    return membership?.membership.role ?? null;
+  }
+
   private async findScopedAssets(
     scope: PartnerOrOrgScope,
     options?: {
@@ -235,10 +247,37 @@ export class AssetService {
     }
 
     const totalValue = Number(dto.totalValue);
-    if (Number.isNaN(totalValue) || totalValue <= 0) {
+    if (!Number.isFinite(totalValue) || totalValue <= 0) {
       throw new BadRequestException(
         'Property valuation must be greater than 0',
       );
+    }
+
+    const rentalIncome =
+      dto.rentalIncome !== undefined &&
+      dto.rentalIncome !== null &&
+      String(dto.rentalIncome).trim() !== ''
+        ? Number(dto.rentalIncome)
+        : null;
+
+    if (
+      rentalIncome !== null &&
+      (!Number.isFinite(rentalIncome) || rentalIncome < 0)
+    ) {
+      throw new BadRequestException(
+        'Annual gross income must be 0 or greater.',
+      );
+    }
+
+    const assetSize =
+      dto.assetSize !== undefined &&
+      dto.assetSize !== null &&
+      String(dto.assetSize).trim() !== ''
+        ? Number(dto.assetSize)
+        : null;
+
+    if (assetSize !== null && (!Number.isFinite(assetSize) || assetSize < 0)) {
+      throw new BadRequestException('Gross area must be 0 or greater.');
     }
 
     let uploadedUrls: string[] = [];
@@ -270,14 +309,8 @@ export class AssetService {
         description: dto.description.trim(),
         totalValue,
         location: dto.location?.trim() || null,
-        rentalIncome:
-          dto.rentalIncome !== undefined && dto.rentalIncome !== null
-            ? Number(dto.rentalIncome)
-            : null,
-        assetSize:
-          dto.assetSize !== undefined && dto.assetSize !== null
-            ? Number(dto.assetSize)
-            : null,
+        rentalIncome,
+        assetSize,
         galleryImages,
         legalDocuments,
         financialDocuments,
@@ -306,19 +339,26 @@ export class AssetService {
       );
       return savedAsset;
     } catch (err: unknown) {
+      if (uploadedUrls.length > 0 && this.storageService?.deleteFile) {
+        await Promise.allSettled(
+          uploadedUrls.map((url) => this.storageService.deleteFile(url)),
+        );
+      }
+
       if (
         err instanceof ForbiddenException ||
         err instanceof BadRequestException
       ) {
         throw err;
       }
+
       const errorMessage =
         err instanceof Error ? err.message : 'Unknown database error';
       this.logger.error(
-        `Asset creation failed: ${errorMessage}. Files uploaded: ${uploadedUrls.length}`,
+        `Asset creation failed: ${errorMessage}. Cleaned up ${uploadedUrls.length} uploaded file(s).`,
       );
       throw new BadRequestException(
-        'Asset creation failed. Please check your data and try again.',
+        'Asset creation failed. Please verify all fields and uploaded files.',
       );
     }
   }
@@ -1250,7 +1290,11 @@ export class AssetService {
    * Approves physical property due diligence so tranches (InvestmentProduct)
    * can be structured, reviewed (Legal + Islamic Finance), and tokenized.
    */
-  async approve(assetId: string, actorUserId?: string): Promise<Asset> {
+  async approve(
+    assetId: string,
+    actorUserId?: string,
+    requestedOrgId?: string,
+  ): Promise<Asset> {
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
       relations: ['partner', 'partner.user'],
@@ -1258,6 +1302,9 @@ export class AssetService {
 
     if (!asset) throw new NotFoundException('Asset not found');
 
+    if (asset.status === AssetStatus.LIQUIDATED) {
+      throw new BadRequestException('Cannot approve a liquidated asset.');
+    }
     if (asset.status === AssetStatus.APPROVED) {
       throw new BadRequestException('Asset is already approved.');
     }
@@ -1265,11 +1312,14 @@ export class AssetService {
     asset.status = AssetStatus.APPROVED;
     const updatedAsset = await this.assetRepo.save(asset);
 
+    const orgId = updatedAsset.organizationId || requestedOrgId || null;
     const auditActorId = actorUserId || updatedAsset.partner?.user?.id;
-    if (updatedAsset.organizationId && auditActorId) {
+    if (orgId && auditActorId) {
+      const actorOrgRole = await this.resolveActorOrgRole(actorUserId, orgId);
       await this.auditService.record({
-        organizationId: updatedAsset.organizationId,
+        organizationId: orgId,
         actorUserId: auditActorId,
+        actorOrgRole,
         action: 'ASSET_APPROVED',
         entityType: 'Asset',
         entityId: updatedAsset.id,
@@ -1287,21 +1337,35 @@ export class AssetService {
     return updatedAsset;
   }
 
-  async freeze(assetId: string, actorUserId?: string): Promise<Asset> {
+  async freeze(
+    assetId: string,
+    actorUserId?: string,
+    requestedOrgId?: string,
+  ): Promise<Asset> {
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
       relations: ['partner', 'partner.user'],
     });
     if (!asset) throw new NotFoundException('Asset not found');
 
+    if (asset.status === AssetStatus.LIQUIDATED) {
+      throw new BadRequestException('Cannot freeze a liquidated asset.');
+    }
+    if (asset.status === AssetStatus.FREEZ) {
+      throw new BadRequestException('Asset is already frozen.');
+    }
+
     asset.status = AssetStatus.FREEZ;
     const updatedAsset = await this.assetRepo.save(asset);
 
+    const orgId = updatedAsset.organizationId || requestedOrgId || null;
     const auditActorId = actorUserId || updatedAsset.partner?.user?.id;
-    if (updatedAsset.organizationId && auditActorId) {
+    if (orgId && auditActorId) {
+      const actorOrgRole = await this.resolveActorOrgRole(actorUserId, orgId);
       await this.auditService.record({
-        organizationId: updatedAsset.organizationId,
+        organizationId: orgId,
         actorUserId: auditActorId,
+        actorOrgRole,
         action: 'ASSET_FROZEN',
         entityType: 'Asset',
         entityId: updatedAsset.id,
@@ -1316,6 +1380,7 @@ export class AssetService {
     assetId: string,
     reason: string,
     actorUserId?: string,
+    requestedOrgId?: string,
   ): Promise<Asset> {
     const asset = await this.assetRepo.findOne({
       where: { id: assetId },
@@ -1323,19 +1388,28 @@ export class AssetService {
     });
     if (!asset) throw new NotFoundException('Asset not found');
 
+    if (asset.status === AssetStatus.LIQUIDATED) {
+      throw new BadRequestException('Cannot reject a liquidated asset.');
+    }
+
+    const trimmedReason =
+      reason?.trim() || 'Rejected during administrative review';
     asset.status = AssetStatus.REJECTED;
-    asset.rejectionReason = reason;
+    asset.rejectionReason = trimmedReason;
     const updatedAsset = await this.assetRepo.save(asset);
 
+    const orgId = updatedAsset.organizationId || requestedOrgId || null;
     const auditActorId = actorUserId || updatedAsset.partner?.user?.id;
-    if (updatedAsset.organizationId && auditActorId) {
+    if (orgId && auditActorId) {
+      const actorOrgRole = await this.resolveActorOrgRole(actorUserId, orgId);
       await this.auditService.record({
-        organizationId: updatedAsset.organizationId,
+        organizationId: orgId,
         actorUserId: auditActorId,
+        actorOrgRole,
         action: 'ASSET_REJECTED',
         entityType: 'Asset',
         entityId: updatedAsset.id,
-        metadata: { title: updatedAsset.title, reason },
+        metadata: { title: updatedAsset.title, reason: trimmedReason },
       });
     }
 
@@ -1346,9 +1420,9 @@ export class AssetService {
           'asset.rejected',
           {
             title: 'Asset Listing Rejected',
-            message: `Your asset listing "${updatedAsset.title}" was not approved. Reason: ${reason}`,
+            message: `Your asset listing "${updatedAsset.title}" was not approved. Reason: ${trimmedReason}`,
             asset: updatedAsset.title,
-            reason,
+            reason: trimmedReason,
             timestamp: new Date(),
           },
         );

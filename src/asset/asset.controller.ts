@@ -22,6 +22,7 @@ import { UserRole } from '../user/enums/user-role.enum';
 import { CreateAssetDto } from './dto/create-asset.dto';
 import { UpdateAssetStatusDto } from './dto/update-asset.dto';
 import { KycGuard } from 'src/auth/guards/kyc.guard';
+import { VerifiedPartnerOnboardingGuard } from './guards/verified-partner-onboarding.guard';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('assets')
@@ -37,7 +38,7 @@ export class AssetController {
   }
 
   @Post()
-  @UseGuards(KycGuard)
+  @UseGuards(KycGuard, VerifiedPartnerOnboardingGuard)
   @Roles(UserRole.PARTNER)
   @UseInterceptors(
     FileFieldsInterceptor(
@@ -72,16 +73,23 @@ export class AssetController {
   @Roles(UserRole.ADMIN)
   updateStatus(
     @Req() req,
+    @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('id') id: string,
     @Body() dto: UpdateAssetStatusDto,
   ) {
     const actorUserId = req.user?.userId || req.user?.id;
+    const requestedOrgId = this.extractOrgId(headers);
     if (dto.status === 'APPROVED')
-      return this.assetService.approve(id, actorUserId);
+      return this.assetService.approve(id, actorUserId, requestedOrgId);
     if (dto.status === 'REJECTED')
-      return this.assetService.reject(id, dto.reason || '', actorUserId);
+      return this.assetService.reject(
+        id,
+        dto.reason || '',
+        actorUserId,
+        requestedOrgId,
+      );
     if (dto.status === 'FREEZ')
-      return this.assetService.freeze(id, actorUserId);
+      return this.assetService.freeze(id, actorUserId, requestedOrgId);
     throw new BadRequestException('Invalid status');
   }
 

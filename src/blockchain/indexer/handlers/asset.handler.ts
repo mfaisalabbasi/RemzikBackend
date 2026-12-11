@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource, IsNull } from 'typeorm';
 import { AssetStatus } from '../../../asset/enums/asset-status.enum';
+import { OfferingStatus } from '../../../asset/enums/investment-product.enum';
 import { InvestmentProduct } from '../../../asset/investment-product.entity';
 
 @Injectable()
@@ -19,26 +20,31 @@ export class AssetEventHandler {
     const productRepo = this.dataSource.getRepository(InvestmentProduct);
 
     try {
-      // Find matching product tranche by tokenAddress, productName, or parent asset title
+      // 1. Exact match by tokenAddress or tranche productName
       let product = await productRepo.findOne({
-        where: [
-          { tokenAddress },
-          { productName: assetName },
-          { asset: { title: assetName, status: AssetStatus.APPROVED } },
-        ],
+        where: [{ tokenAddress }, { productName: assetName }],
         relations: ['asset'],
       });
 
+      // 2. Fallback only if a single un-tokenized tranche exists for an APPROVED asset matching assetName
       if (!product) {
-        // Fallback: Pick the oldest un-tokenized product on an APPROVED physical asset
-        product = await productRepo.findOne({
+        const candidates = await productRepo.find({
           where: {
             tokenAddress: IsNull(),
-            asset: { status: AssetStatus.APPROVED },
+            asset: { title: assetName, status: AssetStatus.APPROVED },
           },
           relations: ['asset'],
           order: { createdAt: 'ASC' },
         });
+
+        if (candidates.length === 1) {
+          product = candidates[0];
+        } else if (candidates.length > 1) {
+          this.logger.warn(
+            `⚠️ Ambiguous AssetPodDeployed for "${assetName}" (${candidates.length} un-tokenized tranches found). Skipping fallback sync; Token: ${tokenAddress}, Tx: ${txHash}`,
+          );
+          return;
+        }
       }
 
       if (!product) {
@@ -48,24 +54,29 @@ export class AssetEventHandler {
         return;
       }
 
-      // Check if already fully in sync to avoid redundant DB writes
-      if (
-        product.tokenAddress === tokenAddress &&
-        product.treasuryAddress === treasuryAddress &&
-        product.governanceAddress === governanceAddress
-      ) {
+      const alreadySynced =
+        product.tokenAddress?.toLowerCase() === tokenAddress.toLowerCase() &&
+        product.treasuryAddress?.toLowerCase() ===
+          treasuryAddress.toLowerCase() &&
+        product.governanceAddress?.toLowerCase() ===
+          governanceAddress.toLowerCase() &&
+        product.offeringStatus === OfferingStatus.ACTIVE;
+
+      if (alreadySynced) {
         return;
       }
 
-      // Self-healing sync onto the tranche product
       product.tokenAddress = tokenAddress;
       product.treasuryAddress = treasuryAddress;
       product.governanceAddress = governanceAddress;
+      if (product.offeringStatus !== OfferingStatus.COMPLETED) {
+        product.offeringStatus = OfferingStatus.ACTIVE;
+      }
 
       await productRepo.save(product);
 
       this.logger.log(
-        `✅ [Self-Healed] Tranche Pod successfully synced for "${product.productName}" (Asset: ${product.asset?.title}) -> Token: ${tokenAddress} (Tx: ${txHash})`,
+        `✅ [Synced] Tranche Pod synced for "${product.productName}" (Asset: ${product.asset?.title}) -> Token: ${tokenAddress} (Tx: ${txHash})`,
       );
     } catch (error: any) {
       this.logger.error(

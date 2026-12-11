@@ -10,10 +10,21 @@ export class GovernanceHandler {
 
   constructor(private readonly dataSource: DataSource) {}
 
-  /**
-   * Handles ProposalCreated events from PropertyGovernance contracts.
-   * Ensures idempotency so late-waking indexers or double block scans don't duplicate records.
-   */
+  private async resolveProductByAddress(
+    manager: EntityManager,
+    contractAddress?: string,
+  ): Promise<InvestmentProduct | null> {
+    if (!contractAddress) return null;
+
+    return manager.findOne(InvestmentProduct, {
+      where: [
+        { governanceAddress: contractAddress },
+        { tokenAddress: contractAddress },
+      ],
+      relations: ['asset'],
+    });
+  }
+
   async handleProposalCreated(eventData: {
     proposalId: string | number;
     assetAddress: string;
@@ -21,77 +32,100 @@ export class GovernanceHandler {
     txHash: string;
     blockNumber: number;
   }): Promise<void> {
-    const { proposalId, assetAddress, description } = eventData;
+    const { proposalId, assetAddress, description, txHash } = eventData;
     const numericProposalId = Number(proposalId);
 
-    await this.dataSource.transaction(async (manager: EntityManager) => {
-      // 1. Resolve InvestmentProduct & underlying Asset by governance or token address
-      const product = await manager.findOne(InvestmentProduct, {
-        where: [
-          { governanceAddress: assetAddress },
-          { tokenAddress: assetAddress },
-        ],
-        relations: ['asset'],
-      });
+    if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
+      this.logger.warn(`Skipping invalid ProposalCreated id: ${proposalId}`);
+      return;
+    }
 
+    await this.dataSource.transaction(async (manager: EntityManager) => {
+      const product = await this.resolveProductByAddress(manager, assetAddress);
       const asset = product?.asset;
+
       if (!product || !asset) {
         this.logger.error(
-          `❌ [GovernanceIndexer] Product/Asset not found for contract address: ${assetAddress}`,
+          `[GovernanceIndexer] Product/Asset not found for contract address: ${assetAddress}`,
         );
         return;
       }
 
-      // 2. Idempotency Check: Look for existing proposal by proposalId and asset
       const existingProposal = await manager.findOne(GovernanceProposal, {
-        where: { proposalId: numericProposalId, asset: { id: asset.id } },
+        where: {
+          proposalId: numericProposalId,
+          asset: { id: asset.id },
+          productId: product.id,
+        },
       });
 
       if (existingProposal) {
-        this.logger.warn(
-          `⚠️ [GovernanceIndexer] Proposal ID #${numericProposalId} for Asset ${asset.id} already exists. Skipping.`,
-        );
+        if (!existingProposal.txHash && txHash) {
+          existingProposal.txHash = txHash;
+          await manager.save(existingProposal);
+        }
         return;
       }
 
-      // 3. Create and persist new proposal record matching your service schema precisely
       const newProposal = manager.create(GovernanceProposal, {
         proposalId: numericProposalId,
         asset,
+        productId: product.id,
         description,
-        status: 'PENDING',
+        status: 'ACTIVE',
+        txHash: txHash || null,
       });
 
       await manager.save(newProposal);
 
       this.logger.log(
-        `✅ [GovernanceIndexer] Successfully indexed Proposal #${numericProposalId} for Asset ${asset.id} (Product ${product.id})`,
+        `[GovernanceIndexer] Indexed Proposal #${numericProposalId} for Asset ${asset.id} (Product ${product.id})`,
       );
     });
   }
 
-  /**
-   * Handles Voted events.
-   */
   async handleVoted(eventData: {
     proposalId: string | number;
+    assetAddress?: string;
     voterWallet: string;
     support: boolean;
     weight: string;
     txHash: string;
   }): Promise<void> {
-    const { proposalId, voterWallet, support, weight } = eventData;
+    const { proposalId, assetAddress, voterWallet, support, weight } =
+      eventData;
     const numericProposalId = Number(proposalId);
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
-      const proposal = await manager.findOne(GovernanceProposal, {
-        where: { proposalId: numericProposalId },
-        relations: ['asset'],
-      });
+      let proposal: GovernanceProposal | null = null;
+
+      if (assetAddress) {
+        const product = await this.resolveProductByAddress(
+          manager,
+          assetAddress,
+        );
+        if (product?.asset?.id) {
+          proposal = await manager.findOne(GovernanceProposal, {
+            where: {
+              proposalId: numericProposalId,
+              asset: { id: product.asset.id },
+              productId: product.id,
+            },
+            relations: ['asset'],
+          });
+        }
+      }
 
       if (!proposal) {
-        this.logger.error(
-          `❌ [GovernanceIndexer] Proposal #${numericProposalId} not found for voting event.`,
+        proposal = await manager.findOne(GovernanceProposal, {
+          where: { proposalId: numericProposalId },
+          relations: ['asset'],
+        });
+      }
+
+      if (!proposal) {
+        this.logger.warn(
+          `[GovernanceIndexer] Proposal #${numericProposalId} not found for vote event.`,
         );
         return;
       }
@@ -102,42 +136,57 @@ export class GovernanceHandler {
 
       if (!user) {
         this.logger.warn(
-          `⚠️ [GovernanceIndexer] Voter wallet ${voterWallet} performed on-chain vote but has no local User profile linked yet.`,
+          `[GovernanceIndexer] Voter wallet ${voterWallet} has no linked local User profile yet.`,
         );
       }
 
       this.logger.log(
-        `✅ [GovernanceIndexer] Recorded vote on Proposal #${numericProposalId} by ${voterWallet} (Support: ${support}, Weight: ${weight})`,
+        `[GovernanceIndexer] Recorded vote on Proposal #${numericProposalId} by ${voterWallet} (Support: ${support}, Weight: ${weight})`,
       );
     });
   }
 
-  /**
-   * Handles ProposalExecuted events to keep off-chain state synced with on-chain execution.
-   */
   async handleProposalExecuted(eventData: {
     proposalId: string | number;
+    assetAddress?: string;
     txHash: string;
   }): Promise<void> {
-    const { proposalId } = eventData;
+    const { proposalId, assetAddress } = eventData;
     const numericProposalId = Number(proposalId);
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
-      const proposal = await manager.findOne(GovernanceProposal, {
-        where: { proposalId: numericProposalId },
-      });
+      let proposal: GovernanceProposal | null = null;
+
+      if (assetAddress) {
+        const product = await this.resolveProductByAddress(
+          manager,
+          assetAddress,
+        );
+        if (product?.asset?.id) {
+          proposal = await manager.findOne(GovernanceProposal, {
+            where: {
+              proposalId: numericProposalId,
+              asset: { id: product.asset.id },
+              productId: product.id,
+            },
+          });
+        }
+      }
 
       if (!proposal) {
-        this.logger.error(
-          `❌ [GovernanceIndexer] Proposal #${numericProposalId} not found for execution event.`,
+        proposal = await manager.findOne(GovernanceProposal, {
+          where: { proposalId: numericProposalId },
+        });
+      }
+
+      if (!proposal) {
+        this.logger.warn(
+          `[GovernanceIndexer] Proposal #${numericProposalId} not found for execution event.`,
         );
         return;
       }
 
       if (proposal.status === 'EXECUTED') {
-        this.logger.warn(
-          `⚠️ [GovernanceIndexer] Proposal #${numericProposalId} is already marked EXECUTED.`,
-        );
         return;
       }
 
@@ -148,7 +197,7 @@ export class GovernanceHandler {
       );
 
       this.logger.log(
-        `✅ [GovernanceIndexer] Proposal #${numericProposalId} status updated to EXECUTED.`,
+        `[GovernanceIndexer] Proposal #${numericProposalId} marked EXECUTED.`,
       );
     });
   }

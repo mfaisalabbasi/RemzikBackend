@@ -8,12 +8,14 @@ import { InvestmentProduct } from '../asset/investment-product.entity';
 import { TradeModule } from 'src/secondary-market/trade/trade.module';
 import { BlockchainModule } from 'src/blockchain/blockchain.module';
 import { GovernanceModule } from 'src/governance/governance.module';
+import { OrganizationModule } from 'src/organization/organization.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([AssetToken, Asset, InvestmentProduct]),
     TradeModule,
     BlockchainModule,
+    OrganizationModule,
     forwardRef(() => GovernanceModule), // ✅ Governance module added here
   ],
   providers: [TokenizationService],

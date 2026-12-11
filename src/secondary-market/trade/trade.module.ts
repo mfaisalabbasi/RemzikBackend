@@ -10,6 +10,9 @@ import { OwnershipModule } from '../../ownership/ownership.module';
 import { LedgerModule } from '../../ledger/ledger.module';
 import { TradeLockModule } from './trade-lock.module';
 import { User } from 'src/user/user.entity';
+import { KycProfile } from 'src/kyc/kyc.entity';
+import { PartnerProfile } from 'src/partner/partner.entity';
+import { OrganizationModule } from 'src/organization/organization.module';
 import { EscrowModule } from 'src/escrow/escrow.module';
 import { OracleService } from './oracle.service';
 import { Asset } from 'src/asset/asset.entity';
@@ -21,6 +24,8 @@ import { InvestmentProduct } from 'src/asset/investment-product.entity';
       Trade,
       SecondaryMarketListing,
       User,
+      KycProfile,
+      PartnerProfile,
       Asset,
       InvestmentProduct,
     ]),
@@ -29,6 +34,7 @@ import { InvestmentProduct } from 'src/asset/investment-product.entity';
     OwnershipModule,
     LedgerModule,
     TradeLockModule,
+    OrganizationModule,
     EscrowModule,
   ],
   providers: [TradeService, OracleService],

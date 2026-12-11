@@ -47,7 +47,6 @@ export class GovernanceController {
       return scoped;
     }
 
-    // Fallback to legacy/unassigned proposals on the asset when none are tied to this tranche
     return this.proposalRepository.find({
       where: { asset: { id: assetId }, productId: IsNull() },
       relations: ['product'],
@@ -62,13 +61,23 @@ export class GovernanceController {
     @Body('duration') duration: number,
     @Body('productId') productId?: string,
   ) {
-    if (!desc || !duration) {
-      throw new BadRequestException('Description and duration are required.');
+    const cleanDesc = String(desc || '').trim();
+    const numericDuration = Number(duration);
+
+    if (
+      !cleanDesc ||
+      !Number.isFinite(numericDuration) ||
+      numericDuration <= 0
+    ) {
+      throw new BadRequestException(
+        'Valid description and positive duration are required.',
+      );
     }
+
     return this.governanceService.proposeAction(
       assetId,
-      desc,
-      duration,
+      cleanDesc,
+      numericDuration,
       productId,
     );
   }
@@ -76,13 +85,18 @@ export class GovernanceController {
   @Post(':assetId/execute/:proposalId')
   async execute(
     @Param('assetId') assetId: string,
-    @Param('proposalId') proposalId: number,
+    @Param('proposalId') proposalId: string,
     @Body('productId') productId?: string,
     @Query('productId') queryProductId?: string,
   ) {
+    const numericProposalId = Number(proposalId);
+    if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
+      throw new BadRequestException('Proposal ID must be a positive integer.');
+    }
+
     return this.governanceService.executeProposal(
       assetId,
-      proposalId,
+      numericProposalId,
       productId || queryProductId,
     );
   }

@@ -92,12 +92,20 @@ export class RecoveryService {
       where: { id: requestId },
     });
     if (!request) throw new NotFoundException('Recovery request not found');
+
+    if (request.status === RecoveryStatus.COMPLETED) {
+      return request;
+    }
+
     if (
       request.status !== RecoveryStatus.PENDING_DOCUMENTS &&
       request.status !== RecoveryStatus.UNDER_REVIEW &&
-      request.status !== RecoveryStatus.APPROVED
+      request.status !== RecoveryStatus.APPROVED &&
+      request.status !== RecoveryStatus.PROCESSING_BLOCKCHAIN
     ) {
-      throw new BadRequestException('Request is already processed or rejected');
+      throw new BadRequestException(
+        `Request cannot be executed from status ${request.status}`,
+      );
     }
 
     const user = await this.userRepo.findOne({ where: { id: request.userId } });
@@ -122,13 +130,13 @@ export class RecoveryService {
     request.status = RecoveryStatus.APPROVED;
     await this.recoveryRepo.save(request);
 
+    const txHashes: string[] = [];
+
     try {
       request.status = RecoveryStatus.PROCESSING_BLOCKCHAIN;
       await this.recoveryRepo.save(request);
 
       await this.blockchainService.ensureWalletWhitelisted(newWallet);
-
-      const txHashes: string[] = [];
 
       if (
         tokenAddress &&
@@ -215,7 +223,6 @@ export class RecoveryService {
         }
       }
 
-      // Update active user wallet only AFTER on-chain recovery succeeds
       await this.userRepo.update(
         { id: request.userId },
         { walletAddress: newWallet },
@@ -246,8 +253,12 @@ export class RecoveryService {
 
       return savedRequest;
     } catch (error: any) {
-      // Do NOT overwrite user.walletAddress on failure
-      request.status = RecoveryStatus.REJECTED;
+      // Preserve any partial txHashes and return request to APPROVED so an operator
+      // can retry safely without permanently rejecting an approved recovery.
+      if (txHashes.length > 0) {
+        request.txHash = txHashes.join(',');
+      }
+      request.status = RecoveryStatus.APPROVED;
       await this.recoveryRepo.save(request);
 
       try {
@@ -255,7 +266,7 @@ export class RecoveryService {
           request.userId,
           'recovery.failed',
           {
-            title: 'Wallet Recovery Failed',
+            title: 'Wallet Recovery Execution Interrupted',
             message: `On-chain recovery execution failed: ${error.message}`,
             requestId: request.id,
             timestamp: new Date(),

@@ -30,16 +30,28 @@ export class AuthService {
     const user = await this.userService.validateUser(email, password);
     if (!user) throw new UnauthorizedException('Invalid credentials');
 
+    // Provision or sync wallet idempotently on login without blocking auth on transient Privy errors
+    try {
+      const provisioned =
+        await this.walletProvisionService.provisionMobileWallet(user.id);
+      user.walletAddress = provisioned.walletAddress;
+      user.privyUserId = provisioned.privyUserId;
+    } catch (err) {
+      this.logger.warn(
+        `[Login] Wallet provisioning warning for user ${user.id}: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+
     const payload = {
       userId: user.id,
       sub: user.id,
       role: user.role,
-      isActive: user.isActive, // ✅ Added for strategy consistency
+      isActive: user.isActive,
     };
 
     const accessToken = this.jwtService.sign(payload);
 
-    // 🛡️ NOTIFICATION: Inform user of login session
+    // NOTIFICATION: Inform user of login session
     try {
       await this.notificationOrchestrator.buildAndSave(user.id, 'auth.login', {
         title: 'New Login Detected',
@@ -66,7 +78,7 @@ export class AuthService {
   }
 
   /**
-   * 🛡️ Generates a custom JWT for Privy verification.
+   * Generates a custom JWT for Privy verification.
    * If the user doesn't have a privyUserId yet (new registration),
    * it provisions the wallet automatically on demand.
    */
@@ -79,10 +91,10 @@ export class AuthService {
       throw new UnauthorizedException('User profile not found.');
     }
 
-    // 🚀 Self-Healing: Provision wallet automatically if missing during registration
+    // Self-Healing: Provision wallet automatically if missing
     if (!user.privyUserId || !user.walletAddress) {
       this.logger.log(
-        `ℹ️ [AuthService] Provisioning missing Privy wallet for user ${userId}...`,
+        `[AuthService] Provisioning missing Privy wallet for user ${userId}...`,
       );
       const provisioned =
         await this.walletProvisionService.provisionMobileWallet(userId);
@@ -90,7 +102,7 @@ export class AuthService {
       user.walletAddress = provisioned.walletAddress;
       await this.userRepository.save(user);
 
-      // 🛡️ NOTIFICATION: Inform user wallet provisioned
+      // NOTIFICATION: Inform user wallet provisioned
       try {
         await this.notificationOrchestrator.buildAndSave(
           userId,
@@ -114,7 +126,7 @@ export class AuthService {
 
     const payload = {
       iss: 'remzik-backend',
-      sub: user.privyUserId, // 👈 Bound to Privy user ID
+      sub: user.privyUserId,
       aud: process.env.PRIVY_APP_ID || 'remzik-app',
       iat: now,
       exp: now + 60 * 15, // Valid for 15 minutes
@@ -157,7 +169,7 @@ export class AuthService {
       const token = `${tokenData}.${signature}`;
       return { token, walletAddress: user.walletAddress };
     } catch (error: any) {
-      this.logger.error('❌ Failed to sign custom Privy token:', error);
+      this.logger.error('Failed to sign custom Privy token:', error);
       throw new InternalServerErrorException(
         'Could not generate secure session token: ' + (error.message || error),
       );

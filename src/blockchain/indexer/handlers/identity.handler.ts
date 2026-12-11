@@ -1,16 +1,34 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { User } from '../../../user/user.entity'; // Adjust path if your User entity lives elsewhere
+import { ethers } from 'ethers';
+import { User } from '../../../user/user.entity';
+
 @Injectable()
 export class IdentityEventHandler {
   private readonly logger = new Logger(IdentityEventHandler.name);
 
   constructor(private readonly dataSource: DataSource) {}
 
-  /**
-   * Handles the IdentityUpdated event from the RemzikIdentityRegistry contract.
-   * Automatically updates the user's KYC verification status in the PostgreSQL database.
-   */
+  private normalizeWallet(address: string): string {
+    try {
+      return ethers.getAddress(address.trim());
+    } catch {
+      return address.trim().toLowerCase();
+    }
+  }
+
+  private async findUserByWallet(walletAddress: string): Promise<User | null> {
+    const userRepository = this.dataSource.getRepository(User);
+    const normalized = this.normalizeWallet(walletAddress);
+
+    return userRepository
+      .createQueryBuilder('user')
+      .where('LOWER(user.walletAddress) = LOWER(:wallet)', {
+        wallet: normalized,
+      })
+      .getOne();
+  }
+
   async handleIdentityUpdated(
     investorWallet: string,
     isVerified: boolean,
@@ -19,19 +37,15 @@ export class IdentityEventHandler {
     const userRepository = this.dataSource.getRepository(User);
 
     try {
-      // Find user by their wallet address (case-insensitive search if supported, or direct match)
-      const user = await userRepository.findOne({
-        where: { walletAddress: investorWallet },
-      });
+      const user = await this.findUserByWallet(investorWallet);
 
       if (!user) {
         this.logger.warn(
-          `⚠️ IdentityUpdated event received for unknown wallet ${investorWallet} (Tx: ${txHash}). Skipping DB sync.`,
+          `IdentityUpdated event received for unknown wallet ${investorWallet} (Tx: ${txHash}). Skipping DB sync.`,
         );
         return;
       }
 
-      // Check if status is already in sync to avoid redundant DB writes
       if (user.isVerified === isVerified) {
         return;
       }
@@ -40,20 +54,16 @@ export class IdentityEventHandler {
       await userRepository.save(user);
 
       this.logger.log(
-        `✅ Successfully synced IdentityUpdated for wallet ${investorWallet} -> isVerified: ${isVerified} (Tx: ${txHash})`,
+        `Synced IdentityUpdated for wallet ${user.walletAddress || investorWallet} -> isVerified: ${isVerified} (Tx: ${txHash})`,
       );
     } catch (error: any) {
       this.logger.error(
-        `❌ Failed to handle IdentityUpdated event for wallet ${investorWallet}: ${error.message}`,
+        `Failed to handle IdentityUpdated event for wallet ${investorWallet}: ${error.message}`,
         error.stack,
       );
     }
   }
 
-  /**
-   * Handles the IdentityFreezeToggled event from the RemzikIdentityRegistry contract.
-   * Updates the user's freeze status in the PostgreSQL database if applicable.
-   */
   async handleIdentityFreezeToggled(
     investorWallet: string,
     isFrozen: boolean,
@@ -62,29 +72,25 @@ export class IdentityEventHandler {
     const userRepository = this.dataSource.getRepository(User);
 
     try {
-      const user = await userRepository.findOne({
-        where: { walletAddress: investorWallet },
-      });
+      const user = await this.findUserByWallet(investorWallet);
 
       if (!user) {
         this.logger.warn(
-          `⚠️ IdentityFreezeToggled event received for unknown wallet ${investorWallet} (Tx: ${txHash}). Skipping DB sync.`,
+          `IdentityFreezeToggled event received for unknown wallet ${investorWallet} (Tx: ${txHash}). Skipping DB sync.`,
         );
         return;
       }
 
-      // If your User entity has a 'isFrozen' property, update it.
-      // If it's named differently (e.g., 'status'), adjust it here.
       if ('isFrozen' in user && (user as any).isFrozen !== isFrozen) {
         (user as any).isFrozen = isFrozen;
         await userRepository.save(user);
         this.logger.log(
-          `🔒 Successfully synced IdentityFreezeToggled for wallet ${investorWallet} -> isFrozen: ${isFrozen} (Tx: ${txHash})`,
+          `Synced IdentityFreezeToggled for wallet ${user.walletAddress || investorWallet} -> isFrozen: ${isFrozen} (Tx: ${txHash})`,
         );
       }
     } catch (error: any) {
       this.logger.error(
-        `❌ Failed to handle IdentityFreezeToggled event for wallet ${investorWallet}: ${error.message}`,
+        `Failed to handle IdentityFreezeToggled event for wallet ${investorWallet}: ${error.message}`,
         error.stack,
       );
     }

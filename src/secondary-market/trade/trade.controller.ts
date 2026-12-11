@@ -12,10 +12,14 @@ import { CreateTradeDto } from './dto/create-trade.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
+import { RolesGuard } from 'src/auth/guards/roles.guard';
+import { Roles } from 'src/auth/decorators/roles.decorator';
+import { KycGuard } from 'src/auth/guards/kyc.guard';
+import { UserRole } from 'src/user/enums/user-role.enum';
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { CurrentUser } from 'src/auth/decorators/current-user.decorator';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('secondary-market/trade')
 export class TradeController {
   constructor(
@@ -25,6 +29,8 @@ export class TradeController {
   ) {}
 
   @Post('create')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async create(
     @CurrentUser('userId') userId: string,
     @Body() dto: CreateTradeDto,
@@ -47,6 +53,8 @@ export class TradeController {
   // =========================================================
 
   @Post('intent')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async createIntent(
     @CurrentUser('userId') userId: string,
     @Body()
@@ -77,6 +85,8 @@ export class TradeController {
   // =========================================================
 
   @Post(':id/submit-tx')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async submitTransaction(
     @CurrentUser('userId') userId: string,
     @Param('id') tradeId: string,
@@ -100,6 +110,8 @@ export class TradeController {
   // =========================================================
 
   @Post('execute/:listingId')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async execute(
     @CurrentUser('userId') userId: string,
     @Param('listingId') listingId: string,
@@ -143,6 +155,7 @@ export class TradeController {
   // =========================================================
 
   @Get(':id/db-status')
+  @Roles(UserRole.INVESTOR)
   async getLiveTradeStatus(
     @CurrentUser('userId') userId: string,
     @Param('id') id: string,
@@ -163,16 +176,20 @@ export class TradeController {
   }
 
   @Get()
+  @Roles(UserRole.INVESTOR)
   async allTrades() {
     return this.tradeService.getTrades();
   }
 
   @Get('active')
+  @Roles(UserRole.INVESTOR)
   async getActiveTrades(@CurrentUser('userId') userId: string) {
     return this.tradeService.getUserTrades(userId);
   }
 
   @Post('settle/:tradeId')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async settle(
     @CurrentUser('userId') userId: string,
     @Param('tradeId') tradeId: string,
@@ -180,10 +197,14 @@ export class TradeController {
     if (!userId) throw new BadRequestException('Invalid user session');
     return await this.tradeService.settleTrade(tradeId, userId);
   }
+
   // =========================================================
   // CANCEL / ROLLBACK ON-CHAIN TRADE INTENT
   // =========================================================
+
   @Post(':id/cancel-intent')
+  @UseGuards(KycGuard)
+  @Roles(UserRole.INVESTOR)
   async cancelIntent(
     @CurrentUser('userId') userId: string,
     @Param('id') tradeId: string,

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -11,10 +11,12 @@ import { PartnerModule } from '../partner/partner.module';
 import { InvestorModule } from '../investor/investor.module';
 import { StorageModule } from '../storage/storage.module';
 import { WalletModule } from 'src/wallet/wallet.module';
+import { AuthModule } from '../auth/auth.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([User]),
+    forwardRef(() => AuthModule),
 
     PartnerModule,
     InvestorModule,

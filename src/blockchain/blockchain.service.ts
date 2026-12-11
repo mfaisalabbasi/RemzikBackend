@@ -59,7 +59,11 @@ export class BlockchainService implements OnModuleInit {
       throw new Error('ADMIN_PRIVATE_KEY is not configured.');
     }
 
-    this.chainId = Number(this.configService.get<string>('CHAIN_ID') || 31337);
+    this.chainId = Number(
+      this.configService.get<string>('BLOCKCHAIN_CHAIN_ID') ||
+        this.configService.get<string>('CHAIN_ID') ||
+        31337,
+    );
 
     if (!Number.isInteger(this.chainId) || this.chainId <= 0) {
       throw new Error(`Invalid CHAIN_ID: ${this.chainId}`);
@@ -854,12 +858,29 @@ export class BlockchainService implements OnModuleInit {
     newWallet: string,
     amount: string,
   ): Promise<string> {
-    const recoveryManagerAddress = this.configService.get<string>(
+    const rawManagerAddress = this.configService.get<string>(
       'RECOVERY_MANAGER_CONTRACT_ADDRESS',
     );
 
-    if (!recoveryManagerAddress) {
+    if (!rawManagerAddress) {
       throw new Error('RECOVERY_MANAGER_CONTRACT_ADDRESS is missing.');
+    }
+
+    const recoveryManagerAddress = this.normalizeAddress(
+      rawManagerAddress,
+      'recoveryManagerAddress',
+    );
+    const normalizedToken = this.normalizeAddress(tokenAddress, 'tokenAddress');
+    const normalizedOldWallet = this.normalizeAddress(oldWallet, 'oldWallet');
+    const normalizedNewWallet = this.normalizeAddress(newWallet, 'newWallet');
+
+    if (normalizedOldWallet === normalizedNewWallet) {
+      throw new Error('Old wallet and new wallet must be different.');
+    }
+
+    const parsedAmount = BigInt(String(amount || '0').trim());
+    if (parsedAmount <= 0n) {
+      throw new Error('Recovery amount must be greater than zero.');
     }
 
     const recoveryContract = new ethers.Contract(
@@ -871,10 +892,10 @@ export class BlockchainService implements OnModuleInit {
     );
 
     const tx = await recoveryContract.recoverWallet(
-      tokenAddress,
-      oldWallet,
-      newWallet,
-      BigInt(amount),
+      normalizedToken,
+      normalizedOldWallet,
+      normalizedNewWallet,
+      parsedAmount,
     );
 
     const receipt = await tx.wait();
@@ -1372,6 +1393,95 @@ export class BlockchainService implements OnModuleInit {
     return receipt;
   }
 
+  async createProposalOnChain(
+    governanceAddress: string,
+    description: string,
+    duration: number,
+  ) {
+    const governance = this.normalizeAddress(
+      governanceAddress,
+      'governanceAddress',
+    );
+    const cleanDescription = String(description || '').trim();
+    const numericDuration = Number(duration);
+
+    if (!cleanDescription) {
+      throw new Error('Proposal description is required.');
+    }
+    if (!Number.isFinite(numericDuration) || numericDuration <= 0) {
+      throw new Error('Proposal duration must be greater than zero.');
+    }
+
+    const governanceContract = new ethers.Contract(
+      governance,
+      [
+        'function createProposal(string memory _description, uint256 _duration) external',
+      ],
+      this.managedSigner,
+    );
+
+    const tx = await governanceContract.createProposal(
+      cleanDescription,
+      Math.floor(numericDuration),
+    );
+    const receipt = await tx.wait();
+
+    if (!receipt || receipt.status !== 1) {
+      throw new Error('Proposal creation failed.');
+    }
+
+    return tx;
+  }
+
+  async executeProposalOnChain(governanceAddress: string, proposalId: number) {
+    const governance = this.normalizeAddress(
+      governanceAddress,
+      'governanceAddress',
+    );
+    const numericProposalId = Number(proposalId);
+
+    if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
+      throw new Error(`Invalid proposal ID: ${proposalId}`);
+    }
+
+    const governanceContract = new ethers.Contract(
+      governance,
+      ['function executeProposal(uint256 _proposalId) external'],
+      this.managedSigner,
+    );
+
+    const tx = await governanceContract.executeProposal(numericProposalId);
+    const receipt = await tx.wait();
+
+    if (!receipt || receipt.status !== 1) {
+      throw new Error(`Proposal execution failed: ${numericProposalId}`);
+    }
+
+    return tx;
+  }
+
+  async getProposalStatus(governanceAddress: string, proposalId: number) {
+    const governance = this.normalizeAddress(
+      governanceAddress,
+      'governanceAddress',
+    );
+    const numericProposalId = Number(proposalId);
+
+    if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
+      throw new Error(`Invalid proposal ID: ${proposalId}`);
+    }
+
+    const governanceContract = new ethers.Contract(
+      governance,
+      [
+        'function proposals(uint256) view returns (string description, uint256 voteYes, uint256 voteNo, uint256 deadline, bool executed, bool exists)',
+      ],
+      this.provider,
+    );
+
+    return governanceContract.proposals(numericProposalId);
+  }
+
   async triggerLiquidationOnChain(governanceAddress: string) {
     const governance = this.normalizeAddress(
       governanceAddress,
@@ -1385,10 +1495,7 @@ export class BlockchainService implements OnModuleInit {
     );
 
     try {
-      const tx = await governanceContract.emergencyLiquidate({
-        gasLimit: 150_000n,
-      });
-
+      const tx = await governanceContract.emergencyLiquidate();
       const receipt = await tx.wait();
 
       if (!receipt || receipt.status !== 1) {
@@ -1399,7 +1506,8 @@ export class BlockchainService implements OnModuleInit {
     } catch (error: any) {
       if (
         error.message?.includes('EnforcedPause') ||
-        error.data === '0xd93c0665'
+        error.data === '0xd93c0665' ||
+        error?.info?.error?.data === '0xd93c0665'
       ) {
         this.logger.warn(
           `Governance contract ${governance} appears to already be paused/liquidated.`,
@@ -1412,58 +1520,6 @@ export class BlockchainService implements OnModuleInit {
 
       throw error;
     }
-  }
-
-  async createProposalOnChain(
-    governanceAddress: string,
-    description: string,
-    duration: number,
-  ) {
-    const governanceContract = new ethers.Contract(
-      governanceAddress,
-      [
-        'function createProposal(string memory _description, uint256 _duration) external',
-      ],
-      this.managedSigner,
-    );
-
-    const tx = await governanceContract.createProposal(description, duration);
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('Proposal creation failed.');
-    }
-
-    return tx;
-  }
-
-  async executeProposalOnChain(governanceAddress: string, proposalId: number) {
-    const governanceContract = new ethers.Contract(
-      governanceAddress,
-      ['function executeProposal(uint256 _proposalId) external'],
-      this.managedSigner,
-    );
-
-    const tx = await governanceContract.executeProposal(proposalId);
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Proposal execution failed: ${proposalId}`);
-    }
-
-    return tx;
-  }
-
-  async getProposalStatus(governanceAddress: string, proposalId: number) {
-    const governanceContract = new ethers.Contract(
-      governanceAddress,
-      [
-        'function proposals(uint256) view returns (string description, uint256 voteYes, uint256 voteNo, uint256 deadline, bool executed, bool exists)',
-      ],
-      this.provider,
-    );
-
-    return governanceContract.proposals(proposalId);
   }
 
   async updatePriceBand(tokenAddress: string, min: string, max: string) {

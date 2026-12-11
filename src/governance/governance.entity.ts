@@ -10,13 +10,20 @@ import {
 import { Asset } from '../asset/asset.entity';
 import { InvestmentProduct } from '../asset/investment-product.entity';
 
+export type GovernanceProposalStatus =
+  | 'PENDING'
+  | 'ACTIVE'
+  | 'EXECUTED'
+  | 'LIQUIDATED';
+
 @Entity('governance_proposals')
 export class GovernanceProposal {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
+  @Index()
   @Column()
-  proposalId!: number; // Mapping to on-chain ID
+  proposalId!: number;
 
   @Column()
   description!: string;
@@ -25,7 +32,10 @@ export class GovernanceProposal {
     type: 'varchar',
     default: 'PENDING',
   })
-  status!: 'PENDING' | 'ACTIVE' | 'EXECUTED' | 'LIQUIDATED';
+  status!: GovernanceProposalStatus;
+
+  @Column({ type: 'varchar', nullable: true })
+  txHash?: string | null;
 
   @ManyToOne(() => Asset, (asset) => asset.governanceProposals)
   asset!: Asset;

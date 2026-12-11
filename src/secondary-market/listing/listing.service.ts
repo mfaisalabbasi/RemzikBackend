@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
   InternalServerErrorException,
   Logger,
@@ -10,6 +11,7 @@ import { Repository, EntityManager } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Mutex } from 'async-mutex';
 import * as crypto from 'crypto';
+import { ethers } from 'ethers';
 import { SecondaryMarketListing } from './listing.entity';
 import { CreateListingDto } from './dto/create-listing.dto';
 import { OwnershipService } from '../../ownership/ownership.service';
@@ -42,6 +44,28 @@ export class ListingService {
     private readonly userRepo: Repository<User>,
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
+
+  private async assertSellerWhitelisted(userId: string): Promise<void> {
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (!user) {
+      throw new NotFoundException('User account not found.');
+    }
+
+    const walletAddress = String((user as any).walletAddress || '').trim();
+    if (!walletAddress || !ethers.isAddress(walletAddress)) {
+      throw new BadRequestException(
+        'A valid verified wallet address is required before listing on the secondary market.',
+      );
+    }
+
+    const isWhitelisted =
+      await this.blockchainService.isVerified(walletAddress);
+    if (!isWhitelisted) {
+      throw new ForbiddenException(
+        'Wallet is not whitelisted on the identity registry to list or trade on the secondary market.',
+      );
+    }
+  }
 
   private async resolveTrancheContext(
     assetId: string,
@@ -103,6 +127,8 @@ export class ListingService {
     txHash: string,
     listingId: string,
   ): Promise<SecondaryMarketListing> {
+    await this.assertSellerWhitelisted(sellerId);
+
     return await this.listingMutex.runExclusive(async () => {
       const isActive = await this.blockchainService.isListingActive(listingId);
       if (!isActive) {
@@ -137,7 +163,7 @@ export class ListingService {
             txHash,
           });
 
-          const saved = await manager.save(listing);
+          const saved = await manager.save(SecondaryMarketListing, listing);
 
           await this.auditService.log(
             {
@@ -177,7 +203,13 @@ export class ListingService {
   async prepareListing(
     sellerId: string,
     dto: CreateListingDto,
-  ): Promise<string> {
+  ): Promise<{
+    listingId: string;
+    productId: string | null;
+    tokenAddress: string | null;
+  }> {
+    await this.assertSellerWhitelisted(sellerId);
+
     return await this.listingMutex.runExclusive(async () => {
       const { productId, tokenAddress } = await this.resolveTrancheContext(
         dto.assetId,
@@ -268,53 +300,75 @@ export class ListingService {
           blockchainStatus: 'PENDING',
         });
 
-        await manager.save(listing);
-        return listingId;
+        await manager.save(SecondaryMarketListing, listing);
+        return { listingId, productId, tokenAddress };
       });
     });
   }
 
   async confirmListing(
     listingId: string,
+    userId: string,
     txHash?: string,
   ): Promise<SecondaryMarketListing> {
+    await this.assertSellerWhitelisted(userId);
+
     return await this.listingMutex.runExclusive(async () => {
       const isActive = await this.blockchainService.isListingActive(listingId);
-      if (!isActive)
+      if (!isActive) {
         throw new BadRequestException(
           'Listing not found or not active on-chain.',
         );
+      }
 
-      const listing = await this.listingRepo.findOne({
-        where: { id: listingId },
+      const savedListing = await this.listingRepo.manager.transaction(
+        async (manager: EntityManager) => {
+          const lockedListing = await manager.findOne(SecondaryMarketListing, {
+            where: { id: listingId },
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          if (!lockedListing) {
+            throw new NotFoundException('Listing record not found.');
+          }
+
+          if (lockedListing.sellerId !== userId) {
+            throw new BadRequestException(
+              'Not authorized to confirm this listing.',
+            );
+          }
+
+          if (!lockedListing.productId) {
+            const resolved = await this.resolveTrancheContext(
+              lockedListing.assetId,
+              null,
+            );
+            lockedListing.productId = resolved.productId;
+            lockedListing.tokenAddress = resolved.tokenAddress;
+          }
+
+          lockedListing.status = ListingStatus.ACTIVE;
+          lockedListing.blockchainStatus = 'CONFIRMED';
+          if (txHash) {
+            lockedListing.txHash = txHash;
+          }
+
+          return await manager.save(SecondaryMarketListing, lockedListing);
+        },
+      );
+
+      const hydrated = await this.listingRepo.findOne({
+        where: { id: savedListing.id },
         relations: ['asset', 'product'],
       });
-      if (!listing) throw new NotFoundException('Listing record not found.');
-
-      if (!listing.productId) {
-        const resolved = await this.resolveTrancheContext(
-          listing.assetId,
-          null,
-        );
-        listing.productId = resolved.productId;
-        listing.tokenAddress = resolved.tokenAddress;
-      }
-
-      listing.status = ListingStatus.ACTIVE;
-      listing.blockchainStatus = 'CONFIRMED';
-      if (txHash) {
-        listing.txHash = txHash;
-      }
-
-      const savedListing = await this.listingRepo.save(listing);
 
       try {
         await this.notificationOrchestrator.buildAndSave(
-          listing.sellerId,
+          savedListing.sellerId,
           'listing.confirmed',
           {
             title: 'Listing Confirmed',
-            message: `Your listing for "${listing.asset?.title || 'Asset'}" has been confirmed on-chain.`,
+            message: `Your listing for "${hydrated?.asset?.title || 'Asset'}" has been confirmed on-chain.`,
             listingId: savedListing.id,
             productId: savedListing.productId,
             timestamp: new Date(),
@@ -326,7 +380,7 @@ export class ListingService {
         );
       }
 
-      return savedListing;
+      return hydrated || savedListing;
     });
   }
 

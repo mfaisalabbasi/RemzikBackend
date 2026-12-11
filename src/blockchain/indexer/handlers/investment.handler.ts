@@ -38,12 +38,23 @@ export class InvestmentHandler {
       blockNumber,
     } = eventData;
 
+    const normalizedTxHash = String(txHash || '')
+      .trim()
+      .toLowerCase();
+    if (!/^0x[a-f0-9]{64}$/.test(normalizedTxHash)) {
+      this.logger.warn(
+        `⚠️ Ignoring indexer event with invalid txHash: ${txHash}`,
+      );
+      return;
+    }
+
     await this.dataSource.transaction(async (manager: EntityManager) => {
       // 1. Idempotency guard: check if this specific txHash was already recorded
-      const existingInvestment = await manager.findOne(Investment, {
-        where: { txHash },
-        lock: { mode: 'pessimistic_write' },
-      });
+      const existingInvestment = await manager
+        .createQueryBuilder(Investment, 'inv')
+        .setLock('pessimistic_write')
+        .where('LOWER(inv.txHash) = :txHash', { txHash: normalizedTxHash })
+        .getOne();
 
       if (existingInvestment) {
         if (existingInvestment.status === InvestmentStatus.CONFIRMED) {
@@ -58,16 +69,16 @@ export class InvestmentHandler {
           existingInvestment.status === InvestmentStatus.PROCESSING
         ) {
           existingInvestment.status = InvestmentStatus.CONFIRMED;
+          existingInvestment.txHash = normalizedTxHash;
           existingInvestment.blockNumber = String(blockNumber);
           existingInvestment.confirmedAt =
             existingInvestment.confirmedAt || new Date();
-          await manager.save(existingInvestment);
+          await manager.save(Investment, existingInvestment);
           this.logger.warn(
             `⚠️ Transaction ${txHash} already recorded on active investment ${existingInvestment.id}; marked CONFIRMED.`,
           );
           return;
         }
-        // If existingInvestment.status === InvestmentStatus.FAILED, fall through to late-settlement reconciliation
       }
 
       // 2. Resolve Investor Profile (case-insensitive wallet match)
@@ -120,7 +131,6 @@ export class InvestmentHandler {
       const unitPrice = Number(token?.sharePrice || product.unitPrice || 0);
       const totalCost = parsedUnits * unitPrice;
 
-      // Helper to decrement availableShares safely when shares were not already reserved
       const deductAvailableSharesIfNeeded = async (
         unitsToDeduct: number,
         strictAvailability: boolean,
@@ -143,7 +153,6 @@ export class InvestmentHandler {
         return true;
       };
 
-      // Helper to update tranche funding & allocate Ownership
       const applyTrancheFundingAndOwnership = async (
         unitsToAllocate: number,
         costToAdd: number,
@@ -181,8 +190,7 @@ export class InvestmentHandler {
         );
       };
 
-      // 4A. Check for an active (PENDING or PROCESSING) investment intent
-      // Shares were ALREADY reserved when the intent was created, so do NOT subtract availableShares again.
+      // 4A. Check for an active (PENDING or PROCESSING) investment intent without another txHash
       const activeIntent = await manager
         .createQueryBuilder(Investment, 'inv')
         .setLock('pessimistic_write')
@@ -190,6 +198,7 @@ export class InvestmentHandler {
         .andWhere('inv.status IN (:...statuses)', {
           statuses: [InvestmentStatus.PENDING, InvestmentStatus.PROCESSING],
         })
+        .andWhere('inv.txHash IS NULL')
         .andWhere(
           '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
           {
@@ -204,7 +213,7 @@ export class InvestmentHandler {
         const allocatedUnits = Number(activeIntent.units || parsedUnits);
         const allocatedCost = Number(activeIntent.amount || totalCost);
 
-        activeIntent.txHash = txHash;
+        activeIntent.txHash = normalizedTxHash;
         activeIntent.productId = activeIntent.productId || product.id;
         activeIntent.blockNumber = String(blockNumber);
         activeIntent.status = InvestmentStatus.CONFIRMED;
@@ -220,7 +229,6 @@ export class InvestmentHandler {
       }
 
       // 4B. Check if a previously timed-out / FAILED intent settled late on-chain
-      // Its shares were restored on failure/timeout, so re-reserve only if enough shares remain.
       const timedOutIntent =
         existingInvestment &&
         existingInvestment.status === InvestmentStatus.FAILED
@@ -234,10 +242,9 @@ export class InvestmentHandler {
               .andWhere('inv.status = :status', {
                 status: InvestmentStatus.FAILED,
               })
-              .andWhere(
-                '(inv.txHash IS NULL OR LOWER(inv.txHash) = LOWER(:txHash))',
-                { txHash },
-              )
+              .andWhere('(inv.txHash IS NULL OR LOWER(inv.txHash) = :txHash)', {
+                txHash: normalizedTxHash,
+              })
               .andWhere(
                 '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
                 {
@@ -260,7 +267,7 @@ export class InvestmentHandler {
           return;
         }
 
-        timedOutIntent.txHash = txHash;
+        timedOutIntent.txHash = normalizedTxHash;
         timedOutIntent.productId = timedOutIntent.productId || product.id;
         timedOutIntent.blockNumber = String(blockNumber);
         timedOutIntent.status = InvestmentStatus.CONFIRMED;
@@ -291,7 +298,7 @@ export class InvestmentHandler {
         blockNumber: String(blockNumber),
         status: InvestmentStatus.CONFIRMED,
         confirmedAt: new Date(),
-        txHash,
+        txHash: normalizedTxHash,
       });
 
       await manager.save(Investment, newInvestment);

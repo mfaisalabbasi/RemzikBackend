@@ -203,6 +203,12 @@ export class DistributionService {
     productId?: string | null,
     requestedOrgId?: string,
   ) {
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+      throw new BadRequestException(
+        'Distribution amount must be greater than zero.',
+      );
+    }
+
     let batchIdResult = '';
     let auditedOrgId: string | null = null;
     let auditedOrgRole: OrganizationRole | null = null;
@@ -271,7 +277,7 @@ export class DistributionService {
 
         if (isLastInvestor) {
           const rawLastYield = totalAmount - allocatedGrossTotal;
-          grossUserYield = Math.round(rawLastYield * 100) / 100;
+          grossUserYield = Math.max(0, Math.round(rawLastYield * 100) / 100);
         } else {
           const userShareOfUnits = Number(holder.units) / totalUnitsCirculating;
           grossUserYield =
@@ -376,8 +382,13 @@ export class DistributionService {
       throw new NotFoundException('Batch not found or already processed.');
     }
 
-    const batchOrgId =
-      pendingPayouts[0].asset?.organizationId || requestedOrgId || null;
+    const batchOrgId = pendingPayouts[0].asset?.organizationId || null;
+    if (requestedOrgId && batchOrgId && requestedOrgId !== batchOrgId) {
+      throw new ForbiddenException(
+        'Organization header does not match distribution batch tenant.',
+      );
+    }
+
     const partnerUserId = pendingPayouts[0].asset?.partner?.user?.id;
     if (!partnerUserId) {
       throw new BadRequestException(
@@ -413,7 +424,6 @@ export class DistributionService {
         DistributionMode.ON_CHAIN,
     );
 
-    // Pre-compute allocations & Merkle tree before any state mutation
     let distributedNetTotal = 0;
     const offChainAllocations: Array<{
       payout: (typeof offChainList)[0];
@@ -426,7 +436,10 @@ export class DistributionService {
         i === offChainList.length - 1 && onChainList.length === 0;
 
       const individualNetYield = isLastOverall
-        ? Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100
+        ? Math.max(
+            0,
+            Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100,
+          )
         : Math.round(
             Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT) * 100,
           ) / 100;
@@ -447,17 +460,31 @@ export class DistributionService {
 
     for (let i = 0; i < onChainList.length; i++) {
       const payout = onChainList[i];
-      const isLastOnChain =
-        i === onChainList.length - 1 && offChainList.length === 0;
+      const isLastOnChain = i === onChainList.length - 1;
 
       const individualNetYield = isLastOnChain
-        ? Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100
+        ? Math.max(
+            0,
+            Math.round((totalNetToInvestors - distributedNetTotal) * 100) / 100,
+          )
         : Math.round(
             Number(payout.amount) * (1 - this.PLATFORM_FEE_PERCENT) * 100,
           ) / 100;
 
       if (!isLastOnChain) {
         distributedNetTotal += individualNetYield;
+      }
+
+      if (individualNetYield <= 0) {
+        continue;
+      }
+
+      const weiAmountString = ethers
+        .parseUnits(individualNetYield.toFixed(2), this.TOKEN_DECIMALS)
+        .toString();
+
+      if (BigInt(weiAmountString) <= 0n) {
+        continue;
       }
 
       totalOnChainNetGross += individualNetYield;
@@ -470,9 +497,6 @@ export class DistributionService {
       }
 
       const normalizedAddress = ethers.getAddress(userWallet);
-      const weiAmountString = ethers
-        .parseUnits(individualNetYield.toFixed(2), this.TOKEN_DECIMALS)
-        .toString();
 
       onChainEntries.push({
         payout,
@@ -491,8 +515,6 @@ export class DistributionService {
       })),
     );
 
-    // Anchor on-chain FIRST before marking ON_CHAIN claims READY so investors
-    // never see an unanchored batch as claimable.
     let anchorTxHash: string | null = null;
     if (onChainEntries.length > 0 || offChainAllocations.length > 0) {
       if (!resolvedAssetAddress || !ethers.isAddress(resolvedAssetAddress)) {
@@ -607,7 +629,7 @@ export class DistributionService {
             assetAddress: resolvedAssetAddress || '',
             anchorTxHash,
             offChainCount: offChainList.length,
-            onChainCount: onChainList.length,
+            onChainCount: onChainEntries.length,
             merkleRoot: onChainEntries.length > 0 ? merkleRoot : null,
             totalOnChainAmount: totalOnChainNetGross,
           },
@@ -705,7 +727,12 @@ export class DistributionService {
       relations: ['asset'],
     });
 
-    const batchOrgId = sample?.asset?.organizationId || requestedOrgId || null;
+    const batchOrgId = sample?.asset?.organizationId || null;
+    if (requestedOrgId && batchOrgId && requestedOrgId !== batchOrgId) {
+      throw new ForbiddenException(
+        'Organization header does not match distribution batch tenant.',
+      );
+    }
 
     const deleted = await this.distributionRepo.delete({
       batchId: cleanBatchId,
@@ -798,12 +825,13 @@ export class DistributionService {
         throw new NotFoundException('Investor profile not found for user.');
       }
 
-      const distribution = await manager.findOne(Distribution, {
-        where: {
-          batchId: cleanBatchId,
-          investor: { id: investor.id },
-        },
-      });
+      const distribution = await manager
+        .getRepository(Distribution)
+        .createQueryBuilder('dist')
+        .setLock('pessimistic_write')
+        .where('dist.batchId = :batchId', { batchId: cleanBatchId })
+        .andWhere('dist.investorId = :investorId', { investorId: investor.id })
+        .getOne();
 
       if (!distribution) {
         throw new NotFoundException(
@@ -812,40 +840,50 @@ export class DistributionService {
       }
 
       if (distribution.status === PayoutStatus.PAID) {
-        throw new BadRequestException('This yield has already been claimed.');
+        return {
+          success: true,
+          status: PayoutStatus.PAID,
+          alreadyConfirmed: true,
+        };
       }
 
       distribution.status = PayoutStatus.PAID;
       await manager.save(distribution);
 
-      return { success: true, status: PayoutStatus.PAID };
+      return {
+        success: true,
+        status: PayoutStatus.PAID,
+        alreadyConfirmed: false,
+      };
     });
 
-    try {
-      this.logger.log(
-        `📢 Triggering distribution.claimed notification for user: ${userId}`,
-      );
-      await this.notificationOrchestrator.buildAndSave(
-        userId,
-        'distribution.claimed',
-        {
-          title: 'Yield Claimed Successfully',
-          message: `Your on-chain yield claim for batch ${cleanBatchId} has been successfully verified and completed.`,
-          batchId: cleanBatchId,
-          timestamp: new Date(),
-        },
-      );
-      this.logger.log(
-        `✅ Claim notification successfully created and dispatched.`,
-      );
-    } catch (err: any) {
-      this.logger.error(
-        `❌ Failed to send claim notification FULL ERROR: ${err?.message}`,
-        err?.stack,
-      );
+    if (!result.alreadyConfirmed) {
+      try {
+        this.logger.log(
+          `📢 Triggering distribution.claimed notification for user: ${userId}`,
+        );
+        await this.notificationOrchestrator.buildAndSave(
+          userId,
+          'distribution.claimed',
+          {
+            title: 'Yield Claimed Successfully',
+            message: `Your on-chain yield claim for batch ${cleanBatchId} has been successfully verified and completed.`,
+            batchId: cleanBatchId,
+            timestamp: new Date(),
+          },
+        );
+        this.logger.log(
+          `✅ Claim notification successfully created and dispatched.`,
+        );
+      } catch (err: any) {
+        this.logger.error(
+          `❌ Failed to send claim notification FULL ERROR: ${err?.message}`,
+          err?.stack,
+        );
+      }
     }
 
-    return result;
+    return { success: result.success, status: result.status };
   }
 
   async getUserDistributions(userId: string) {

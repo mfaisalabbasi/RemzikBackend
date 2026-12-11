@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import * as crypto from 'crypto';
 import * as nodemailer from 'nodemailer';
 import { ConfigService } from '@nestjs/config';
@@ -19,6 +19,7 @@ import { OrganizationInvitationStatus } from './enums/organization-invitation.en
 import {
   OrganizationMemberStatus,
   OrganizationRole,
+  OrganizationVerificationStatus,
 } from './enums/organization.enums';
 import {
   CreateOrganizationDto,
@@ -29,6 +30,11 @@ import {
 } from './dto/organization.dto';
 import { OrganizationAuditService } from './audit.service';
 import { User } from 'src/user/user.entity';
+import { UserRole } from 'src/user/enums/user-role.enum';
+import { PartnerProfile } from 'src/partner/partner.entity';
+import { PartnerStatus } from 'src/partner/enums/partner-status.enum';
+import { KycProfile } from 'src/kyc/kyc.entity';
+import { KycStatus } from 'src/kyc/enums/kyc-status.enum';
 
 @Injectable()
 export class OrganizationService {
@@ -44,11 +50,19 @@ export class OrganizationService {
     private readonly invitationRepo: Repository<OrganizationInvitation>,
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
+    @InjectRepository(PartnerProfile)
+    private readonly partnerRepo: Repository<PartnerProfile>,
+    @InjectRepository(KycProfile)
+    private readonly kycRepo: Repository<KycProfile>,
     private readonly dataSource: DataSource,
     private readonly auditService: OrganizationAuditService,
     private readonly configService: ConfigService,
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
+
+  private normalizeEmail(email: string): string {
+    return email.trim().toLowerCase();
+  }
 
   private hashToken(rawToken: string): string {
     return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -68,6 +82,98 @@ export class OrganizationService {
       );
     }
     return `${baseUrl.replace(/\/+$/, '')}/invitations/accept?token=${encodeURIComponent(rawToken)}`;
+  }
+
+  private async isUserVerified(
+    userId?: string | null,
+    email?: string | null,
+  ): Promise<boolean> {
+    let user: User | null = null;
+    if (userId) {
+      user = await this.userRepo.findOne({ where: { id: userId } });
+    }
+    if (!user && email) {
+      user = await this.userRepo.findOne({
+        where: { email: this.normalizeEmail(email) },
+      });
+    }
+    if (!user) {
+      return false;
+    }
+
+    if (user.isVerified === true) {
+      return true;
+    }
+
+    const kyc = await this.kycRepo.findOne({
+      where: { user: { id: user.id } },
+      order: { createdAt: 'DESC' },
+    });
+    return kyc?.status === KycStatus.APPROVED;
+  }
+
+  private async assertCanModifyAdminTarget(
+    actorUserId: string,
+    targetMember: OrganizationMember,
+  ): Promise<void> {
+    if (targetMember.role !== OrganizationRole.ORG_ADMIN) {
+      return;
+    }
+
+    const targetIsVerified = await this.isUserVerified(
+      targetMember.userId,
+      targetMember.invitedEmail,
+    );
+    if (!targetIsVerified) {
+      return;
+    }
+
+    const actorIsVerified = await this.isUserVerified(actorUserId);
+    if (!actorIsVerified) {
+      throw new ForbiddenException(
+        'Only a verified ORG_ADMIN can modify or remove a verified ORG_ADMIN.',
+      );
+    }
+  }
+
+  private async deactivateOrphanedStaffUser(
+    manager: EntityManager,
+    userId: string | null | undefined,
+  ): Promise<boolean> {
+    if (!userId) {
+      return false;
+    }
+
+    const memberRepo = manager.getRepository(OrganizationMember);
+    const partnerRepo = manager.getRepository(PartnerProfile);
+    const userRepo = manager.getRepository(User);
+
+    const remainingActiveMemberships = await memberRepo.count({
+      where: {
+        userId,
+        status: OrganizationMemberStatus.ACTIVE,
+      },
+    });
+    if (remainingActiveMemberships > 0) {
+      return false;
+    }
+
+    const partnerProfile = await partnerRepo.findOne({
+      where: { user: { id: userId } },
+    });
+    if (partnerProfile) {
+      return false;
+    }
+
+    const user = await userRepo.findOne({ where: { id: userId } });
+    if (!user) {
+      return false;
+    }
+
+    user.isActive = false;
+    await userRepo.save(user);
+    this.selectedOrgByUser.delete(userId);
+    return true;
   }
 
   private async sendInvitationEmail(params: {
@@ -175,7 +281,8 @@ export class OrganizationService {
       return null;
     }
 
-    const targetOrgId = requestedOrgId || this.selectedOrgByUser.get(userId);
+    const cleanRequestedId = requestedOrgId?.trim() || undefined;
+    const targetOrgId = cleanRequestedId || this.selectedOrgByUser.get(userId);
     const chosen =
       (targetOrgId &&
         memberships.find((m) => m.organizationId === targetOrgId)) ||
@@ -224,11 +331,16 @@ export class OrganizationService {
       throw new NotFoundException('User not found.');
     }
 
-    const memberships = await this.memberRepo.find({
-      where: { userId },
-      relations: ['organization'],
-      order: { createdAt: 'ASC' },
-    });
+    const [memberships, existingPartner] = await Promise.all([
+      this.memberRepo.find({
+        where: { userId },
+        relations: ['organization'],
+        order: { createdAt: 'ASC' },
+      }),
+      this.partnerRepo.findOne({
+        where: { user: { id: userId } },
+      }),
+    ]);
 
     const activeList = memberships.filter(
       (m) => m.status === OrganizationMemberStatus.ACTIVE && m.organization,
@@ -245,6 +357,8 @@ export class OrganizationService {
         email: user.email,
         platformRole: user.role ?? null,
       },
+      hasPartnerProfile: Boolean(existingPartner),
+      canCreateOrganization: Boolean(existingPartner),
       activeOrganizationId: active?.organization.id ?? null,
       organizations: activeList.map((m) => ({
         organizationId: m.organizationId,
@@ -333,9 +447,24 @@ export class OrganizationService {
       );
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const existingPartner = await this.partnerRepo.findOne({
+      where: { user: { id: userId } },
+    });
+
+    if (!existingPartner) {
+      throw new ForbiddenException(
+        'Only registered partners can create an institutional organization.',
+      );
+    }
+
+    const result = await this.dataSource.transaction(async (manager) => {
       const orgRepo = manager.getRepository(Organization);
       const memberRepo = manager.getRepository(OrganizationMember);
+
+      const initialVerificationStatus =
+        existingPartner.status === PartnerStatus.APPROVED
+          ? OrganizationVerificationStatus.VERIFIED
+          : OrganizationVerificationStatus.UNVERIFIED;
 
       const org = orgRepo.create({
         legalName: dto.legalName.trim(),
@@ -345,6 +474,8 @@ export class OrganizationService {
         registrationNumber: dto.registrationNumber?.trim() || null,
         taxIdentifier: dto.taxIdentifier?.trim() || null,
         registeredAddress: dto.registeredAddress?.trim() || null,
+        legacyPartnerId: existingPartner.id,
+        verificationStatus: initialVerificationStatus,
       });
 
       const savedOrg = await orgRepo.save(org);
@@ -352,7 +483,7 @@ export class OrganizationService {
       const ownerMember = memberRepo.create({
         organizationId: savedOrg.id,
         userId: user.id,
-        invitedEmail: user.email.trim().toLowerCase(),
+        invitedEmail: this.normalizeEmail(user.email),
         role: OrganizationRole.ORG_ADMIN,
         status: OrganizationMemberStatus.ACTIVE,
         invitedByUserId: user.id,
@@ -360,32 +491,36 @@ export class OrganizationService {
       });
 
       const savedMember = await memberRepo.save(ownerMember);
-      this.selectedOrgByUser.set(user.id, savedOrg.id);
-
-      await this.auditService.record({
-        organizationId: savedOrg.id,
-        actorUserId: user.id,
-        actorOrgRole: OrganizationRole.ORG_ADMIN,
-        action: 'ORGANIZATION_CREATED',
-        entityType: 'Organization',
-        entityId: savedOrg.id,
-        metadata: {
-          legalName: savedOrg.legalName,
-          jurisdiction: savedOrg.jurisdiction,
-          defaultCurrency: savedOrg.defaultCurrency,
-        },
-      });
-
-      this.logger.log(
-        `Organization ${savedOrg.id} created by user ${userId} as ORG_ADMIN`,
-      );
-
-      return {
-        organization: savedOrg,
-        currentRole: savedMember.role,
-        currentMemberId: savedMember.id,
-      };
+      return { savedOrg, savedMember };
     });
+
+    this.selectedOrgByUser.set(user.id, result.savedOrg.id);
+
+    await this.auditService.record({
+      organizationId: result.savedOrg.id,
+      actorUserId: user.id,
+      actorOrgRole: OrganizationRole.ORG_ADMIN,
+      action: 'ORGANIZATION_CREATED',
+      entityType: 'Organization',
+      entityId: result.savedOrg.id,
+      metadata: {
+        legalName: result.savedOrg.legalName,
+        jurisdiction: result.savedOrg.jurisdiction,
+        defaultCurrency: result.savedOrg.defaultCurrency,
+        legacyPartnerId: result.savedOrg.legacyPartnerId,
+        verificationStatus: result.savedOrg.verificationStatus,
+      },
+    });
+
+    this.logger.log(
+      `Organization ${result.savedOrg.id} created by user ${userId} as ORG_ADMIN`,
+    );
+
+    return {
+      organization: result.savedOrg,
+      currentRole: result.savedMember.role,
+      currentMemberId: result.savedMember.id,
+    };
   }
 
   async updateOrganization(
@@ -473,11 +608,11 @@ export class OrganizationService {
     ]);
 
     const inviteByEmail = new Map(
-      pendingInvites.map((inv) => [inv.invitedEmail.toLowerCase(), inv]),
+      pendingInvites.map((inv) => [this.normalizeEmail(inv.invitedEmail), inv]),
     );
 
     return members.map((m) => {
-      const email = (m.user?.email || m.invitedEmail).toLowerCase();
+      const email = this.normalizeEmail(m.user?.email || m.invitedEmail);
       const pending = inviteByEmail.get(email);
       return {
         id: m.id,
@@ -506,7 +641,21 @@ export class OrganizationService {
       requestedOrgId,
     );
 
-    const normalizedEmail = dto.email.trim().toLowerCase();
+    const normalizedEmail = this.normalizeEmail(dto.email);
+
+    const matchedUser = await this.userRepo.findOne({
+      where: { email: normalizedEmail },
+    });
+
+    if (
+      matchedUser &&
+      (matchedUser.role === UserRole.INVESTOR ||
+        matchedUser.role === UserRole.PARTNER)
+    ) {
+      throw new BadRequestException(
+        `Cannot invite ${normalizedEmail}: accounts already registered as ${matchedUser.role} on Remzik cannot be invited as organization members.`,
+      );
+    }
 
     const existingMember = await this.memberRepo.findOne({
       where: {
@@ -542,20 +691,7 @@ export class OrganizationService {
     const rawToken = this.generateRawToken();
     const invitationUrl = this.buildInvitationUrl(rawToken);
 
-    const matchedUser = await this.userRepo.findOne({
-      where: { email: normalizedEmail },
-    });
-
-    await this.sendInvitationEmail({
-      toEmail: normalizedEmail,
-      organizationName: organization.legalName,
-      role: dto.role,
-      invitationUrl,
-      expiresAt,
-      recipientUserId: matchedUser?.id ?? null,
-    });
-
-    return this.dataSource.transaction(async (manager) => {
+    const txResult = await this.dataSource.transaction(async (manager) => {
       const inviteRepo = manager.getRepository(OrganizationInvitation);
       const memberRepo = manager.getRepository(OrganizationMember);
 
@@ -600,31 +736,42 @@ export class OrganizationService {
         savedMember = await memberRepo.save(created);
       }
 
-      await this.auditService.record({
-        organizationId: organization.id,
-        actorUserId: userId,
-        actorOrgRole: membership.role,
-        action: 'MEMBER_INVITED',
-        entityType: 'OrganizationInvitation',
-        entityId: savedInvite.id,
-        metadata: {
-          invitedEmail: normalizedEmail,
-          role: dto.role,
-          expiresAt: expiresAt.toISOString(),
-        },
-      });
-
-      return {
-        member: savedMember,
-        invitation: {
-          id: savedInvite.id,
-          invitedEmail: savedInvite.invitedEmail,
-          role: savedInvite.role,
-          status: savedInvite.status,
-          expiresAt: savedInvite.expiresAt,
-        },
-      };
+      return { savedMember, savedInvite };
     });
+
+    await this.sendInvitationEmail({
+      toEmail: normalizedEmail,
+      organizationName: organization.legalName,
+      role: dto.role,
+      invitationUrl,
+      expiresAt,
+      recipientUserId: matchedUser?.id ?? null,
+    });
+
+    await this.auditService.record({
+      organizationId: organization.id,
+      actorUserId: userId,
+      actorOrgRole: membership.role,
+      action: 'MEMBER_INVITED',
+      entityType: 'OrganizationInvitation',
+      entityId: txResult.savedInvite.id,
+      metadata: {
+        invitedEmail: normalizedEmail,
+        role: dto.role,
+        expiresAt: expiresAt.toISOString(),
+      },
+    });
+
+    return {
+      member: txResult.savedMember,
+      invitation: {
+        id: txResult.savedInvite.id,
+        invitedEmail: txResult.savedInvite.invitedEmail,
+        role: txResult.savedInvite.role,
+        status: txResult.savedInvite.status,
+        expiresAt: txResult.savedInvite.expiresAt,
+      },
+    };
   }
 
   async previewInvitation(rawToken: string) {
@@ -665,108 +812,120 @@ export class OrganizationService {
   async acceptInvitation(rawToken: string, authenticatedUserId: string) {
     const tokenHash = this.hashToken(rawToken.trim());
 
-    return this.dataSource.transaction(async (manager) => {
-      const inviteRepo = manager.getRepository(OrganizationInvitation);
-      const memberRepo = manager.getRepository(OrganizationMember);
-      const userRepo = manager.getRepository(User);
+    const acceptedResult = await this.dataSource.transaction(
+      async (manager) => {
+        const inviteRepo = manager.getRepository(OrganizationInvitation);
+        const memberRepo = manager.getRepository(OrganizationMember);
+        const userRepo = manager.getRepository(User);
 
-      const invitation = await inviteRepo.findOne({
-        where: { tokenHash },
-        relations: ['organization'],
-      });
-      if (!invitation) {
-        throw new NotFoundException('Invalid invitation token.');
-      }
+        const invitation = await inviteRepo.findOne({
+          where: { tokenHash },
+          relations: ['organization'],
+        });
+        if (!invitation) {
+          throw new NotFoundException('Invalid invitation token.');
+        }
 
-      if (invitation.status !== OrganizationInvitationStatus.PENDING) {
-        throw new BadRequestException(
-          `Invitation cannot be accepted (status: ${invitation.status}).`,
-        );
-      }
+        if (invitation.status !== OrganizationInvitationStatus.PENDING) {
+          throw new BadRequestException(
+            `Invitation cannot be accepted (status: ${invitation.status}).`,
+          );
+        }
 
-      if (invitation.expiresAt <= new Date()) {
-        invitation.status = OrganizationInvitationStatus.EXPIRED;
+        if (invitation.expiresAt <= new Date()) {
+          invitation.status = OrganizationInvitationStatus.EXPIRED;
+          await inviteRepo.save(invitation);
+          throw new BadRequestException('This invitation has expired.');
+        }
+
+        const user = await userRepo.findOne({
+          where: { id: authenticatedUserId },
+        });
+        if (!user || !user.email) {
+          throw new ForbiddenException('Authenticated user email is missing.');
+        }
+
+        if (
+          this.normalizeEmail(user.email) !==
+          this.normalizeEmail(invitation.invitedEmail)
+        ) {
+          throw new ForbiddenException(
+            'This invitation was sent to a different email address than your signed-in account.',
+          );
+        }
+
+        invitation.status = OrganizationInvitationStatus.ACCEPTED;
+        invitation.acceptedAt = new Date();
+        invitation.acceptedByUserId = user.id;
         await inviteRepo.save(invitation);
-        throw new BadRequestException('This invitation has expired.');
-      }
 
-      const user = await userRepo.findOne({
-        where: { id: authenticatedUserId },
-      });
-      if (!user || !user.email) {
-        throw new ForbiddenException('Authenticated user email is missing.');
-      }
-
-      if (
-        user.email.trim().toLowerCase() !==
-        invitation.invitedEmail.trim().toLowerCase()
-      ) {
-        throw new ForbiddenException(
-          'This invitation was sent to a different email address than your signed-in account.',
-        );
-      }
-
-      invitation.status = OrganizationInvitationStatus.ACCEPTED;
-      invitation.acceptedAt = new Date();
-      invitation.acceptedByUserId = user.id;
-      await inviteRepo.save(invitation);
-
-      let member = await memberRepo.findOne({
-        where: {
-          organizationId: invitation.organizationId,
-          userId: user.id,
-        },
-      });
-      if (!member) {
-        member = await memberRepo.findOne({
+        let member = await memberRepo.findOne({
           where: {
             organizationId: invitation.organizationId,
-            invitedEmail: invitation.invitedEmail,
+            userId: user.id,
           },
         });
-      }
+        if (!member) {
+          member = await memberRepo.findOne({
+            where: {
+              organizationId: invitation.organizationId,
+              invitedEmail: this.normalizeEmail(invitation.invitedEmail),
+            },
+          });
+        }
 
-      if (member) {
-        member.userId = user.id;
-        member.role = invitation.role;
-        member.status = OrganizationMemberStatus.ACTIVE;
-        member.joinedAt = member.joinedAt ?? new Date();
-      } else {
-        member = memberRepo.create({
-          organizationId: invitation.organizationId,
+        if (member) {
+          member.userId = user.id;
+          member.role = invitation.role;
+          member.status = OrganizationMemberStatus.ACTIVE;
+          member.joinedAt = member.joinedAt ?? new Date();
+        } else {
+          member = memberRepo.create({
+            organizationId: invitation.organizationId,
+            userId: user.id,
+            invitedEmail: this.normalizeEmail(invitation.invitedEmail),
+            role: invitation.role,
+            status: OrganizationMemberStatus.ACTIVE,
+            invitedByUserId: invitation.invitedByUserId,
+            joinedAt: new Date(),
+          });
+        }
+
+        const savedMember = await memberRepo.save(member);
+
+        return {
+          invitation,
+          savedMember,
           userId: user.id,
-          invitedEmail: invitation.invitedEmail,
-          role: invitation.role,
-          status: OrganizationMemberStatus.ACTIVE,
-          invitedByUserId: invitation.invitedByUserId,
-          joinedAt: new Date(),
-        });
-      }
+        };
+      },
+    );
 
-      const savedMember = await memberRepo.save(member);
-      this.selectedOrgByUser.set(user.id, invitation.organizationId);
+    this.selectedOrgByUser.set(
+      acceptedResult.userId,
+      acceptedResult.invitation.organizationId,
+    );
 
-      await this.auditService.record({
-        organizationId: invitation.organizationId,
-        actorUserId: user.id,
-        actorOrgRole: savedMember.role,
-        action: 'INVITATION_ACCEPTED',
-        entityType: 'OrganizationMember',
-        entityId: savedMember.id,
-        metadata: {
-          invitationId: invitation.id,
-          role: savedMember.role,
-        },
-      });
-
-      return {
-        organizationId: invitation.organizationId,
-        organizationName: invitation.organization?.legalName,
-        membershipId: savedMember.id,
-        role: savedMember.role,
-        status: savedMember.status,
-      };
+    await this.auditService.record({
+      organizationId: acceptedResult.invitation.organizationId,
+      actorUserId: acceptedResult.userId,
+      actorOrgRole: acceptedResult.savedMember.role,
+      action: 'INVITATION_ACCEPTED',
+      entityType: 'OrganizationMember',
+      entityId: acceptedResult.savedMember.id,
+      metadata: {
+        invitationId: acceptedResult.invitation.id,
+        role: acceptedResult.savedMember.role,
+      },
     });
+
+    return {
+      organizationId: acceptedResult.invitation.organizationId,
+      organizationName: acceptedResult.invitation.organization?.legalName,
+      membershipId: acceptedResult.savedMember.id,
+      role: acceptedResult.savedMember.role,
+      status: acceptedResult.savedMember.status,
+    };
   }
 
   async declineInvitation(rawToken: string, authenticatedUserId: string) {
@@ -788,8 +947,8 @@ export class OrganizationService {
     });
     if (
       !user?.email ||
-      user.email.trim().toLowerCase() !==
-        invitation.invitedEmail.trim().toLowerCase()
+      this.normalizeEmail(user.email) !==
+        this.normalizeEmail(invitation.invitedEmail)
     ) {
       throw new ForbiddenException(
         'You can only decline an invitation addressed to your signed-in email.',
@@ -834,6 +993,7 @@ export class OrganizationService {
       throw new BadRequestException('Invitation has already been accepted.');
     }
 
+    const normalizedEmail = this.normalizeEmail(existing.invitedEmail);
     const ttlHours = Number(
       this.configService.get<string>('ORG_INVITATION_TTL_HOURS') || '72',
     );
@@ -842,36 +1002,39 @@ export class OrganizationService {
     const invitationUrl = this.buildInvitationUrl(rawToken);
 
     const matchedUser = await this.userRepo.findOne({
-      where: { email: existing.invitedEmail },
+      where: { email: normalizedEmail },
+    });
+
+    const saved = await this.dataSource.transaction(async (manager) => {
+      const inviteRepo = manager.getRepository(OrganizationInvitation);
+      existing.status = OrganizationInvitationStatus.REVOKED;
+      existing.revokedAt = new Date();
+      await inviteRepo.save(existing);
+
+      const replacement = inviteRepo.create({
+        organizationId: organization.id,
+        invitedEmail: normalizedEmail,
+        role: existing.role,
+        status: OrganizationInvitationStatus.PENDING,
+        tokenHash: this.hashToken(rawToken),
+        invitedByUserId: userId,
+        expiresAt,
+        acceptedAt: null,
+        declinedAt: null,
+        revokedAt: null,
+        acceptedByUserId: null,
+      });
+      return inviteRepo.save(replacement);
     });
 
     await this.sendInvitationEmail({
-      toEmail: existing.invitedEmail,
+      toEmail: normalizedEmail,
       organizationName: organization.legalName,
       role: existing.role,
       invitationUrl,
       expiresAt,
       recipientUserId: matchedUser?.id ?? null,
     });
-
-    existing.status = OrganizationInvitationStatus.REVOKED;
-    existing.revokedAt = new Date();
-    await this.invitationRepo.save(existing);
-
-    const replacement = this.invitationRepo.create({
-      organizationId: organization.id,
-      invitedEmail: existing.invitedEmail,
-      role: existing.role,
-      status: OrganizationInvitationStatus.PENDING,
-      tokenHash: this.hashToken(rawToken),
-      invitedByUserId: userId,
-      expiresAt,
-      acceptedAt: null,
-      declinedAt: null,
-      revokedAt: null,
-      acceptedByUserId: null,
-    });
-    const saved = await this.invitationRepo.save(replacement);
 
     await this.auditService.record({
       organizationId: organization.id,
@@ -920,21 +1083,28 @@ export class OrganizationService {
       );
     }
 
-    existing.status = OrganizationInvitationStatus.REVOKED;
-    existing.revokedAt = new Date();
-    await this.invitationRepo.save(existing);
+    const normalizedEmail = this.normalizeEmail(existing.invitedEmail);
 
-    const member = await this.memberRepo.findOne({
-      where: {
-        organizationId: organization.id,
-        invitedEmail: existing.invitedEmail,
-        status: OrganizationMemberStatus.INVITED,
-      },
+    await this.dataSource.transaction(async (manager) => {
+      const inviteRepo = manager.getRepository(OrganizationInvitation);
+      const memberRepo = manager.getRepository(OrganizationMember);
+
+      existing.status = OrganizationInvitationStatus.REVOKED;
+      existing.revokedAt = new Date();
+      await inviteRepo.save(existing);
+
+      const member = await memberRepo.findOne({
+        where: {
+          organizationId: organization.id,
+          invitedEmail: normalizedEmail,
+          status: OrganizationMemberStatus.INVITED,
+        },
+      });
+      if (member) {
+        member.status = OrganizationMemberStatus.REVOKED;
+        await memberRepo.save(member);
+      }
     });
-    if (member) {
-      member.status = OrganizationMemberStatus.REVOKED;
-      await this.memberRepo.save(member);
-    }
 
     await this.auditService.record({
       organizationId: organization.id,
@@ -986,6 +1156,8 @@ export class OrganizationService {
           'Organization must retain at least one active ORG_ADMIN.',
         );
       }
+
+      await this.assertCanModifyAdminTarget(userId, target);
     }
 
     const previousRole = target.role;
@@ -1055,32 +1227,50 @@ export class OrganizationService {
           'Cannot suspend or revoke the last active ORG_ADMIN.',
         );
       }
+
+      await this.assertCanModifyAdminTarget(userId, target);
     }
 
     const previousStatus = target.status;
-    target.status = dto.status;
-    const saved = await this.memberRepo.save(target);
 
-    if (
-      dto.status === OrganizationMemberStatus.REVOKED &&
-      target.invitedEmail
-    ) {
-      const pendingInvites = await this.invitationRepo.find({
-        where: {
-          organizationId: organization.id,
-          invitedEmail: target.invitedEmail.trim().toLowerCase(),
-          status: OrganizationInvitationStatus.PENDING,
-        },
-      });
-      if (pendingInvites.length > 0) {
-        const now = new Date();
-        for (const inv of pendingInvites) {
-          inv.status = OrganizationInvitationStatus.REVOKED;
-          inv.revokedAt = now;
+    const { saved, accountDeactivated } = await this.dataSource.transaction(
+      async (manager) => {
+        const memberRepo = manager.getRepository(OrganizationMember);
+        const inviteRepo = manager.getRepository(OrganizationInvitation);
+
+        target.status = dto.status;
+        const updatedMember = await memberRepo.save(target);
+
+        let deactivated = false;
+
+        if (dto.status === OrganizationMemberStatus.REVOKED) {
+          if (target.invitedEmail) {
+            const pendingInvites = await inviteRepo.find({
+              where: {
+                organizationId: organization.id,
+                invitedEmail: this.normalizeEmail(target.invitedEmail),
+                status: OrganizationInvitationStatus.PENDING,
+              },
+            });
+            if (pendingInvites.length > 0) {
+              const now = new Date();
+              for (const inv of pendingInvites) {
+                inv.status = OrganizationInvitationStatus.REVOKED;
+                inv.revokedAt = now;
+              }
+              await inviteRepo.save(pendingInvites);
+            }
+          }
+
+          deactivated = await this.deactivateOrphanedStaffUser(
+            manager,
+            target.userId,
+          );
         }
-        await this.invitationRepo.save(pendingInvites);
-      }
-    }
+
+        return { saved: updatedMember, accountDeactivated: deactivated };
+      },
+    );
 
     const action =
       dto.status === OrganizationMemberStatus.SUSPENDED
@@ -1103,10 +1293,11 @@ export class OrganizationService {
         targetEmail: saved.invitedEmail,
         previousStatus,
         newStatus: saved.status,
+        accountDeactivated,
       },
     });
 
-    return { member: saved };
+    return { member: saved, accountDeactivated };
   }
 
   async getAuditLogs(userId: string, requestedOrgId?: string, limit = 100) {
@@ -1150,14 +1341,28 @@ export class OrganizationService {
       }
     }
 
-    membership.status = OrganizationMemberStatus.REVOKED;
-    const saved = await this.memberRepo.save(membership);
+    const { saved, accountDeactivated } = await this.dataSource.transaction(
+      async (manager) => {
+        const memberRepo = manager.getRepository(OrganizationMember);
+        membership.status = OrganizationMemberStatus.REVOKED;
+        const updatedMember = await memberRepo.save(membership);
+
+        const deactivated = await this.deactivateOrphanedStaffUser(
+          manager,
+          userId,
+        );
+
+        return { saved: updatedMember, accountDeactivated: deactivated };
+      },
+    );
 
     if (this.selectedOrgByUser.get(userId) === organization.id) {
       this.selectedOrgByUser.delete(userId);
     }
 
-    const remainingActive = await this.getActiveMembershipForUser(userId);
+    const remainingActive = accountDeactivated
+      ? null
+      : await this.getActiveMembershipForUser(userId);
     if (remainingActive) {
       this.selectedOrgByUser.set(userId, remainingActive.organization.id);
     }
@@ -1172,12 +1377,14 @@ export class OrganizationService {
       metadata: {
         leftRole: membership.role,
         nextOrganizationId: remainingActive?.organization.id ?? null,
+        accountDeactivated,
       },
     });
 
     return {
       leftOrganizationId: organization.id,
       status: saved.status,
+      accountDeactivated,
       nextOrganizationId: remainingActive?.organization.id ?? null,
       nextRole: remainingActive?.membership.role ?? null,
     };

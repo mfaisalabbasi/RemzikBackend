@@ -1,13 +1,27 @@
-// src/recovery/dto/recovery.dto.ts
-import { IsString, IsNotEmpty, IsArray, IsOptional } from 'class-validator';
+import {
+  IsString,
+  IsNotEmpty,
+  IsArray,
+  IsOptional,
+  Matches,
+} from 'class-validator';
+
+const EVM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
 
 export class CreateRecoveryRequestDto {
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  oldWallet!: string;
+  @Matches(EVM_ADDRESS_REGEX, {
+    message: 'oldWallet must be a valid 0x-prefixed EVM address when provided.',
+  })
+  oldWallet?: string;
+
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  newWallet!: string;
+  @Matches(EVM_ADDRESS_REGEX, {
+    message: 'newWallet must be a valid 0x-prefixed EVM address when provided.',
+  })
+  newWallet?: string;
 
   @IsString()
   @IsNotEmpty()
