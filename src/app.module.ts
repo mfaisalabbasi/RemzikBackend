@@ -34,6 +34,7 @@ import { BlockchainModule } from './blockchain/blockchain.module';
 import { GovernanceModule } from './governance/governance.module';
 import { RecoveryModule } from './Recovery/recovery.module';
 import { IndexerModule } from './blockchain/indexer/indexer.module';
+import { IntelligenceModule } from './intelligence/intelligence.module';
 
 @Module({
   imports: [
@@ -82,6 +83,7 @@ import { IndexerModule } from './blockchain/indexer/indexer.module';
     GovernanceModule,
     RecoveryModule,
     IndexerModule,
+    IntelligenceModule,
   ],
   controllers: [AppController],
   providers: [AppService],
