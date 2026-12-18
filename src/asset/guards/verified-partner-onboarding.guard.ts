@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { Request } from 'express';
 import { User } from 'src/user/user.entity';
 import { KycProfile } from 'src/kyc/kyc.entity';
 import { KycStatus } from 'src/kyc/enums/kyc-status.enum';
@@ -14,6 +15,16 @@ import { PartnerProfile } from 'src/partner/partner.entity';
 import { PartnerStatus } from 'src/partner/enums/partner-status.enum';
 import { OrganizationService } from 'src/organization/organization.service';
 import { OrganizationRole } from 'src/organization/enums/organization.enums';
+
+interface GuardRequest extends Request {
+  user?: {
+    userId?: string;
+    sub?: string;
+    id?: string;
+  };
+  organization?: unknown;
+  organizationMembership?: unknown;
+}
 
 const ALLOWED_ASSET_STRUCTURING_ROLES: OrganizationRole[] = [
   OrganizationRole.ORG_ADMIN,
@@ -33,7 +44,7 @@ export class VerifiedPartnerOnboardingGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const request = context.switchToHttp().getRequest();
+    const request = context.switchToHttp().getRequest<GuardRequest>();
     const userPayload = request.user;
     const userId = userPayload?.userId || userPayload?.sub || userPayload?.id;
 
@@ -48,9 +59,10 @@ export class VerifiedPartnerOnboardingGuard implements CanActivate {
       );
     }
 
+    const rawOrgHeader = request.headers?.['x-organization-id'];
     const headerOrgId =
-      typeof request.headers?.['x-organization-id'] === 'string'
-        ? request.headers['x-organization-id'].trim() || undefined
+      typeof rawOrgHeader === 'string'
+        ? rawOrgHeader.trim() || undefined
         : undefined;
 
     const activeOrg = await this.orgService.getActiveMembershipForUser(
@@ -67,10 +79,9 @@ export class VerifiedPartnerOnboardingGuard implements CanActivate {
         );
       }
 
-      const orgVerificationStatus = (activeOrg.organization as any)
-        .verificationStatus;
+      const orgVerificationStatus = activeOrg.organization.verificationStatus;
 
-      if (orgVerificationStatus !== 'VERIFIED') {
+      if (String(orgVerificationStatus) !== 'VERIFIED') {
         const partner = activeOrg.organization.legacyPartnerId
           ? await this.partnerRepo.findOne({
               where: { id: activeOrg.organization.legacyPartnerId },
@@ -83,7 +94,7 @@ export class VerifiedPartnerOnboardingGuard implements CanActivate {
 
         if (!partner || partner.status !== PartnerStatus.APPROVED) {
           throw new ForbiddenException(
-            `Organization verification is ${orgVerificationStatus || partner?.status || 'PENDING'}. Approved organization verification is required before asset onboarding or tranche structuring.`,
+            `Organization verification is ${String(orgVerificationStatus || partner?.status || 'PENDING')}. Approved organization verification is required before asset onboarding or tranche structuring.`,
           );
         }
 

@@ -10,9 +10,11 @@ import {
   Query,
   NotFoundException,
   UnauthorizedException,
+  BadRequestException,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { AdminService } from './admin.service';
-import { AdminActionDto } from './dto/admin-action.dto';
+import { AdminActionDto, UpdateAssetPriceDto } from './dto/admin-action.dto';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
@@ -25,6 +27,22 @@ import { CreateBroadcastDto } from '../broadcast/dto/create-broadcast.dto';
 import { DistributionService } from 'src/distribution/distribution.service';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
 import { OracleService } from 'src/secondary-market/trade/oracle.service';
+
+interface AuthenticatedRequest extends Request {
+  user?: {
+    userId?: string;
+    sub?: string;
+    id?: string;
+  };
+}
+
+function extractActorId(req: AuthenticatedRequest): string {
+  const actorId = req.user?.userId || req.user?.sub || req.user?.id;
+  if (!actorId) {
+    throw new UnauthorizedException('User ID not found in token');
+  }
+  return actorId;
+}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin')
@@ -39,8 +57,8 @@ export class AdminController {
   @Get('notifications')
   @Roles(UserRole.INVESTOR, UserRole.PARTNER, UserRole.ADMIN)
   async getUserNotifications(
-    @Query('userId') userId: string,
-    @Query('role') role: string,
+    @Query('userId') userId?: string,
+    @Query('role') role?: string,
   ) {
     return this.broadcastService.getRecent(20, userId, role);
   }
@@ -53,20 +71,20 @@ export class AdminController {
 
   @Post('partner-action')
   @Roles(UserRole.ADMIN)
-  handlePartner(@Body() dto: AdminActionDto, @Req() req) {
-    return this.adminService.handlePartnerAction(dto, req.user.userId);
+  handlePartner(@Body() dto: AdminActionDto, @Req() req: AuthenticatedRequest) {
+    return this.adminService.handlePartnerAction(dto, extractActorId(req));
   }
 
   @Post('asset-action')
   @Roles(UserRole.ADMIN)
-  handleAsset(@Body() dto: AdminActionDto, @Req() req) {
-    return this.adminService.handleAssetAction(dto, req.user.userId);
+  handleAsset(@Body() dto: AdminActionDto, @Req() req: AuthenticatedRequest) {
+    return this.adminService.handleAssetAction(dto, extractActorId(req));
   }
 
   @Post('kyc-action')
   @Roles(UserRole.ADMIN)
-  handleKyc(@Body() dto: AdminActionDto, @Req() req) {
-    return this.adminService.handleKycAction(dto, req.user.userId);
+  handleKyc(@Body() dto: AdminActionDto, @Req() req: AuthenticatedRequest) {
+    return this.adminService.handleKycAction(dto, extractActorId(req));
   }
 
   @Get('pipeline-snapshot')
@@ -95,8 +113,11 @@ export class AdminController {
 
   @Post('broadcasts')
   @Roles(UserRole.ADMIN)
-  async sendBroadcast(@Body() dto: CreateBroadcastDto, @Req() req) {
-    return await this.broadcastService.create(dto, req.user.userId);
+  async sendBroadcast(
+    @Body() dto: CreateBroadcastDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.broadcastService.create(dto, extractActorId(req));
   }
 
   @Get('investors')
@@ -113,24 +134,19 @@ export class AdminController {
 
   @Patch('investors/:id/approve-kyc')
   @Roles(UserRole.ADMIN)
-  async approveKyc(@Param('id') id: string, @Req() req) {
-    return this.adminService.approveKyc(id, req.user.userId);
+  async approveKyc(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
+    return this.adminService.approveKyc(id, extractActorId(req));
   }
 
   @Patch('investors/:id/reject-kyc')
   @Roles(UserRole.ADMIN)
   async reject(
     @Param('id') id: string,
-    @Body() body: { reason: string },
-    @Req() req: any,
+    @Body() body: { reason?: string },
+    @Req() req: AuthenticatedRequest,
   ) {
-    const adminId = req.user?.userId;
-
-    if (!adminId) {
-      throw new UnauthorizedException('Admin ID not found in token');
-    }
-
-    return await this.adminService.rejectKyc(id, body.reason, adminId);
+    const adminId = extractActorId(req);
+    return this.adminService.rejectKyc(id, body?.reason || '', adminId);
   }
 
   @Patch('investors/:id/toggle-freeze')
@@ -138,22 +154,26 @@ export class AdminController {
   async toggleFreeze(
     @Param('id') id: string,
     @Body('reason') reason: string,
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.adminService.toggleAccountFreeze(id, reason, req.user.userId);
+    return this.adminService.toggleAccountFreeze(
+      id,
+      reason || '',
+      extractActorId(req),
+    );
   }
 
   @Patch('investors/:userId/broadcast')
   @Roles(UserRole.ADMIN)
   async sendTargetedBroadcast(
     @Param('userId') userId: string,
-    @Body() dto: { title: string; message: string; type: any },
+    @Body() dto: { title: string; message: string; type?: string },
   ) {
     return this.broadcastService.sendTargeted(
       userId,
       dto.title,
       dto.message,
-      dto.type,
+      dto.type || 'DIRECTIVE',
     );
   }
 
@@ -170,16 +190,17 @@ export class AdminController {
   }
 
   @Post('partners/message')
+  @Roles(UserRole.ADMIN)
   async sendPartnerMessage(
     @Body()
     body: {
       userId: string;
       title: string;
       message: string;
-      priority: string;
+      priority?: string;
     },
   ) {
-    return await this.broadcastService.sendTargeted(
+    return this.broadcastService.sendTargeted(
       body.userId,
       body.title,
       body.message,
@@ -192,21 +213,26 @@ export class AdminController {
   async updatePartnerStatus(
     @Param('id') id: string,
     @Body('status') status: string,
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return await this.adminService.updatePartnerStatus(
+    if (!status) {
+      throw new BadRequestException('Status is required');
+    }
+    return this.adminService.updatePartnerStatus(
       id,
       status,
-      req.user.userId,
+      extractActorId(req),
     );
   }
 
   @Get('assets')
+  @Roles(UserRole.ADMIN)
   async getAllAssets() {
-    return await this.adminService.findAllAssets();
+    return this.adminService.findAllAssets();
   }
 
   @Get('assets/:id')
+  @Roles(UserRole.ADMIN)
   async getAssetById(@Param('id') id: string) {
     const asset = await this.adminService.findAssetDetail(id);
     if (!asset) {
@@ -220,12 +246,15 @@ export class AdminController {
   async updateAssetStatus(
     @Param('id') id: string,
     @Body() body: { status: string; rejectionReason?: string },
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return await this.adminService.updateAssetStatus(
+    if (!body?.status) {
+      throw new BadRequestException('Status is required');
+    }
+    return this.adminService.updateAssetStatus(
       id,
       body.status,
-      req.user.userId,
+      extractActorId(req),
       body.rejectionReason || '',
     );
   }
@@ -238,14 +267,14 @@ export class AdminController {
 
   @Get('me')
   @Roles(UserRole.ADMIN)
-  async getMe(@Req() req) {
-    return this.adminService.getAdminIdentity(req.user.userId);
+  async getMe(@Req() req: AuthenticatedRequest) {
+    return this.adminService.getAdminIdentity(extractActorId(req));
   }
 
   @Get('my-activity')
   @Roles(UserRole.ADMIN)
-  async getMyActivity(@Req() req) {
-    return this.adminService.getMyAdminActivity(req.user.userId);
+  async getMyActivity(@Req() req: AuthenticatedRequest) {
+    return this.adminService.getMyAdminActivity(extractActorId(req));
   }
 
   @Get('distributions/pending')
@@ -256,12 +285,16 @@ export class AdminController {
 
   @Post('distributions/approve/:batchId')
   @Roles(UserRole.ADMIN)
-  async approveDistribution(@Param('batchId') batchId: string, @Req() req) {
+  async approveDistribution(
+    @Param('batchId') batchId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const adminId = extractActorId(req);
     const result =
       await this.distributionService.approveDistributionBatch(batchId);
 
     await this.broadcastService.sendTargeted(
-      req.user.userId,
+      adminId,
       'Yield Distribution Processed',
       `Batch ${batchId} has been successfully approved and paid out.`,
       'DIRECTIVE',
@@ -291,18 +324,18 @@ export class AdminController {
     @Param('id') id: string,
     @Body('status') status: string,
     @Body('reason') reason: string,
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
   ) {
     const action =
       status === 'APPROVED' ? AdminAction.APPROVE : AdminAction.REJECT;
 
-    return await this.adminService.handleKycAction(
+    return this.adminService.handleKycAction(
       {
         targetId: id,
-        action: action,
+        action,
         reason: reason || '',
       },
-      req.user.userId,
+      extractActorId(req),
     );
   }
 
@@ -311,9 +344,13 @@ export class AdminController {
   async togglePartnerFreeze(
     @Param('id') id: string,
     @Body('reason') reason: string,
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.adminService.togglePartnerFreeze(id, reason, req.user.userId);
+    return this.adminService.togglePartnerFreeze(
+      id,
+      reason || '',
+      extractActorId(req),
+    );
   }
 
   @Get('explorer/unified')
@@ -322,38 +359,33 @@ export class AdminController {
     @Query('query') query?: string,
     @Query('page') page: number = 1,
   ) {
-    return await this.adminService.getExplorerData(query, page);
+    return this.adminService.getExplorerData(query, page);
   }
 
   @Get('explorer/state/:targetId')
   @Roles(UserRole.ADMIN)
   async getTargetState(@Param('targetId') targetId: string) {
-    return await this.adminService.getAddressState(targetId);
+    return this.adminService.getAddressState(targetId);
   }
 
   @Get('explorer/transaction/:txHash')
   @Roles(UserRole.ADMIN)
   async getTransactionDetail(@Param('txHash') txHash: string) {
-    return await this.adminService.getTransactionDetail(txHash);
+    return this.adminService.getTransactionDetail(txHash);
   }
 
   @Patch('assets/:id/update-price')
   @Roles(UserRole.ADMIN)
   async updateAssetPrice(
     @Param('id') id: string,
-    @Body('newPrice') newPrice: number,
-    @Req() req,
+    @Body() dto: UpdateAssetPriceDto,
+    @Req() req: AuthenticatedRequest,
   ) {
-    const adminId = req.user?.userId;
+    const adminId = extractActorId(req);
 
-    if (!adminId) {
-      throw new UnauthorizedException('Admin ID not found in token');
-    }
-
-    // Passes id, newPrice, and adminId to AdminService (which handles DB update, oracle sync, and audit log)
     const updatedAsset = await this.adminService.updateAssetPrice(
       id,
-      newPrice,
+      dto.newPrice,
       adminId,
     );
 

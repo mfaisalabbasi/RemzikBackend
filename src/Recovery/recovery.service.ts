@@ -10,11 +10,24 @@ import { Repository } from 'typeorm';
 import { RecoveryRequestEntity, RecoveryStatus } from './recovery.entity';
 import { CreateRecoveryRequestDto } from './recovery.dto';
 import { User } from '../user/user.entity';
+import { InvestorProfile } from '../investor/investor.entity';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { StorageService } from '../storage/storage.service';
 import { ethers } from 'ethers';
 import { Ownership } from '../ownership/ownership.entity';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+
+export interface AdminRecoveryRequestItem extends Omit<
+  RecoveryRequestEntity,
+  'user'
+> {
+  investorProfileId: string;
+  user: {
+    id: string;
+    name?: string;
+    email?: string;
+  };
+}
 
 @Injectable()
 export class RecoveryService {
@@ -29,6 +42,10 @@ export class RecoveryService {
     private readonly storageService: StorageService,
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   async createRequest(
     userId: string,
@@ -74,9 +91,9 @@ export class RecoveryService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send recovery creation notification: ${err}`,
+        `Failed to send recovery creation notification: ${this.formatError(err)}`,
       );
     }
 
@@ -166,7 +183,7 @@ export class RecoveryService {
         txHashes.push(hash);
       } else {
         const investorProfile = await this.userRepo.manager
-          .getRepository('InvestorProfile')
+          .getRepository(InvestorProfile)
           .findOne({ where: { user: { id: request.userId } } });
 
         if (!investorProfile) {
@@ -178,7 +195,7 @@ export class RecoveryService {
         const ownerships = await this.userRepo.manager
           .getRepository(Ownership)
           .find({
-            where: { investorId: (investorProfile as any).id },
+            where: { investorId: investorProfile.id },
             relations: ['asset', 'product'],
           });
 
@@ -190,9 +207,13 @@ export class RecoveryService {
 
         const tokenAddresses = new Set<string>();
         for (const ownership of ownerships) {
+          const ownershipWithAsset = ownership as Ownership & {
+            asset?: { tokenAddress?: string };
+            product?: { tokenAddress?: string };
+          };
           const addr =
-            (ownership as any).product?.tokenAddress ||
-            (ownership.asset as any)?.tokenAddress;
+            ownershipWithAsset.product?.tokenAddress ||
+            ownershipWithAsset.asset?.tokenAddress;
           if (addr && ethers.isAddress(addr)) {
             tokenAddresses.add(ethers.getAddress(addr));
           }
@@ -245,16 +266,15 @@ export class RecoveryService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send recovery success notification: ${err}`,
+          `Failed to send recovery success notification: ${this.formatError(err)}`,
         );
       }
 
       return savedRequest;
-    } catch (error: any) {
-      // Preserve any partial txHashes and return request to APPROVED so an operator
-      // can retry safely without permanently rejecting an approved recovery.
+    } catch (error: unknown) {
+      const errorMessage = this.formatError(error);
       if (txHashes.length > 0) {
         request.txHash = txHashes.join(',');
       }
@@ -267,19 +287,19 @@ export class RecoveryService {
           'recovery.failed',
           {
             title: 'Wallet Recovery Execution Interrupted',
-            message: `On-chain recovery execution failed: ${error.message}`,
+            message: `On-chain recovery execution failed: ${errorMessage}`,
             requestId: request.id,
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send recovery failure notification: ${err}`,
+          `Failed to send recovery failure notification: ${this.formatError(err)}`,
         );
       }
 
       throw new BadRequestException(
-        `On-chain recovery execution failed: ${error.message}`,
+        `On-chain recovery execution failed: ${errorMessage}`,
       );
     }
   }
@@ -291,13 +311,13 @@ export class RecoveryService {
     });
   }
 
-  async getAllRequestsForAdmin(): Promise<any[]> {
+  async getAllRequestsForAdmin(): Promise<AdminRecoveryRequestItem[]> {
     const requests = await this.recoveryRepo.find({
       order: { createdAt: 'DESC' },
     });
 
     return Promise.all(
-      requests.map(async (req) => {
+      requests.map(async (req): Promise<AdminRecoveryRequestItem> => {
         let investorProfileId: string | null = null;
         let user: { id: string; name?: string; email?: string } | null = null;
 
@@ -308,14 +328,14 @@ export class RecoveryService {
           });
 
           const investorProfile = await this.userRepo.manager
-            .getRepository('InvestorProfile')
+            .getRepository(InvestorProfile)
             .findOne({
               where: { user: { id: req.userId } },
               select: ['id'],
             });
 
           if (investorProfile) {
-            investorProfileId = (investorProfile as any).id;
+            investorProfileId = investorProfile.id;
           }
         }
 
@@ -363,8 +383,10 @@ export class RecoveryService {
           'recovery/selfies',
         );
       }
-    } catch (error) {
-      console.error('Recovery S3 Upload Failed:', error);
+    } catch (error: unknown) {
+      this.logger.error(
+        `Recovery S3 Upload Failed: ${this.formatError(error)}`,
+      );
       throw new InternalServerErrorException(
         'Failed to upload verification files.',
       );
@@ -372,7 +394,9 @@ export class RecoveryService {
 
     request.status = RecoveryStatus.UNDER_REVIEW;
 
-    const uploadedFiles = [documentUrl, selfieUrl].filter(Boolean) as string[];
+    const uploadedFiles = [documentUrl, selfieUrl].filter(
+      (url): url is string => Boolean(url),
+    );
     request.documentUrls = uploadedFiles;
 
     await this.recoveryRepo.save(request);
@@ -389,9 +413,9 @@ export class RecoveryService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send recovery submission notification: ${err}`,
+        `Failed to send recovery submission notification: ${this.formatError(err)}`,
       );
     }
 

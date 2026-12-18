@@ -37,7 +37,7 @@ export class IncomeService {
     dto: CreateIncomeDto,
     requestedOrgId?: string,
   ) {
-    const netAmount = dto.grossAmount - dto.expenses;
+    const netAmount = Number((dto.grossAmount - dto.expenses).toFixed(2));
 
     if (netAmount <= 0) {
       throw new BadRequestException(

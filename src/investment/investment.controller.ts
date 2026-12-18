@@ -11,11 +11,14 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-
+import type { Request as ExpressRequest } from 'express';
 import { getQueueToken } from '@nestjs/bull';
 import type { Queue } from 'bull';
 
-import { InvestmentService } from './investment.service';
+import {
+  InvestmentService,
+  type InvestmentListItem,
+} from './investment.service';
 
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
@@ -25,9 +28,18 @@ import { KycGuard } from 'src/auth/guards/kyc.guard';
 import { UserRole } from '../user/enums/user-role.enum';
 import { InvestmentStatus } from './enums/investment-status.enum';
 
-import { CreateInvestmentDto } from './dto/create-investment.dto';
+import {
+  CreateInvestmentDto,
+  SettlementMode,
+} from './dto/create-investment.dto';
 import { CreateInvestmentIntentDto } from './dto/create-investment-intent.dto';
 import { SubmitTxDto } from './dto/submit-tx.dto';
+
+interface AuthenticatedRequest extends ExpressRequest {
+  user: {
+    userId: string;
+  };
+}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('investments')
@@ -53,15 +65,14 @@ export class InvestmentController {
     }
   }
 
-  // =========================================================
-  // OFF-CHAIN INVESTMENT
-  // =========================================================
-
   @Post()
   @UseGuards(KycGuard)
   @Roles(UserRole.INVESTOR)
-  async create(@Req() req: any, @Body() dto: CreateInvestmentDto) {
-    if (dto.settlementMode === 'ON_CHAIN') {
+  async create(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateInvestmentDto,
+  ) {
+    if (dto.settlementMode === SettlementMode.ON_CHAIN) {
       throw new HttpException(
         'On-chain investments must use the investment intent flow.',
         HttpStatus.BAD_REQUEST,
@@ -79,52 +90,41 @@ export class InvestmentController {
     return this.investmentService.createInvestment(req.user.userId, dto);
   }
 
-  // =========================================================
-  // ON-CHAIN INTENT
-  // =========================================================
-
   @Post('intent')
   @UseGuards(KycGuard)
   @Roles(UserRole.INVESTOR)
-  async createIntent(@Req() req: any, @Body() dto: CreateInvestmentIntentDto) {
+  async createIntent(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateInvestmentIntentDto,
+  ) {
     return this.investmentService.createInvestmentIntent(req.user.userId, dto);
   }
-
-  // =========================================================
-  // SUBMIT INVESTOR-SIGNED TX
-  // =========================================================
 
   @Post(':id/submit-tx')
   @UseGuards(KycGuard)
   @Roles(UserRole.INVESTOR)
   async submitTransaction(
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
     @Param('id') investmentId: string,
     @Body() dto: SubmitTxDto,
   ) {
-    // 1. Save the transaction hash and queue verification
     await this.investmentService.submitOnChainTransaction(
       req.user.userId,
       investmentId,
       dto.txHash,
     );
 
-    // 2. Run initial on-chain verification pipeline
     return this.investmentService.verifyOnChainInvestment(
       investmentId,
       dto.txHash,
     );
   }
 
-  // =========================================================
-  // FAIL / CANCEL ABANDONED OR REJECTED INTENT
-  // =========================================================
-
   @Post(':id/fail')
   @UseGuards(KycGuard)
   @Roles(UserRole.INVESTOR)
   async markFailed(
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
     @Param('id') investmentId: string,
     @Body() body?: { reason?: string },
   ) {
@@ -136,33 +136,24 @@ export class InvestmentController {
     );
   }
 
-  // =========================================================
-  // LEGACY ADMIN CONFIRM
-  // =========================================================
-
   @Patch(':id/confirm')
   @Roles(UserRole.ADMIN)
   async confirm(@Param('id') id: string) {
     return this.investmentService.confirmInvestment(id);
   }
 
-  // =========================================================
-  // MY INVESTMENTS
-  // =========================================================
-
   @Get('me')
   @Roles(UserRole.INVESTOR)
-  async getMy(@Req() req: any) {
+  async getMy(@Req() req: AuthenticatedRequest): Promise<InvestmentListItem[]> {
     return this.investmentService.getMyInvestments(req.user.userId);
   }
 
-  // =========================================================
-  // LIVE INVESTMENT STATUS
-  // =========================================================
-
   @Get(':id/db-status')
   @Roles(UserRole.INVESTOR)
-  async getLiveInvestmentStatus(@Req() req: any, @Param('id') id: string) {
+  async getLiveInvestmentStatus(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+  ) {
     const current = await this.investmentService.getLiveStatus(
       id,
       req.user.userId,

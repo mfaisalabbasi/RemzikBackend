@@ -1,30 +1,38 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Not } from 'typeorm';
+import { FindOptionsWhere, Not, Repository } from 'typeorm';
 import { Broadcast } from './broadcast.entity';
 import { CreateBroadcastDto } from './dto/create-broadcast.dto';
 import { BroadcastGateway } from './broadcast.gateway';
 import { BroadcastTarget } from './enums/broadcast-target.enum';
-import { FirebaseProvider } from '../notifications/firebase.provider'; // 👈 Import FirebaseProvider
-import { User } from 'src/user/user.entity'; // 👈 Import User entity
+import { FirebaseProvider } from '../notifications/firebase.provider';
+import { User } from 'src/user/user.entity';
 
 @Injectable()
 export class BroadcastService {
+  private readonly logger = new Logger(BroadcastService.name);
+
   constructor(
     @InjectRepository(Broadcast)
     private readonly broadcastRepo: Repository<Broadcast>,
     private readonly gateway: BroadcastGateway,
-    private readonly firebaseProvider: FirebaseProvider, // 👈 Inject FirebaseProvider
+    private readonly firebaseProvider: FirebaseProvider,
     @InjectRepository(User)
-    private readonly userRepo: Repository<User>, // 👈 Inject User repository for FCM token lookups
+    private readonly userRepo: Repository<User>,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   async create(dto: CreateBroadcastDto, adminId: string): Promise<Broadcast> {
     try {
       const broadcast = this.broadcastRepo.create({ ...dto, adminId });
-      const saved = (await this.broadcastRepo.save(
-        broadcast,
-      )) as any as Broadcast;
+      const saved = await this.broadcastRepo.save(broadcast);
 
       this.gateway.emitNewBroadcast({
         id: `bcast-${saved.id}`,
@@ -37,7 +45,7 @@ export class BroadcastService {
 
       return saved;
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Unknown error';
+      const msg = this.formatError(error);
       throw new InternalServerErrorException(
         `Could not process broadcast: ${msg}`,
       );
@@ -55,26 +63,22 @@ export class BroadcastService {
         title,
         message,
         target: BroadcastTarget.TARGETED,
-        adminId: userId, // Recipient ID
+        adminId: userId,
       });
 
-      const saved = (await this.broadcastRepo.save(
-        broadcast,
-      )) as any as Broadcast;
+      const saved = await this.broadcastRepo.save(broadcast);
 
-      // 1. Existing WebSocket emission
       if (this.gateway.server) {
         this.gateway.server.to(`user-${userId}`).emit('new_notification', {
           id: `direct-${saved.id}`,
           title: saved.title,
           message: saved.message,
-          type: type,
+          type,
           isBroadcast: false,
           createdAt: saved.createdAt,
         });
       }
 
-      // 2. NEW: Native FCM Push Notification Delivery
       try {
         const user = await this.userRepo.findOne({ where: { id: userId } });
         if (user && user.fcmToken) {
@@ -97,67 +101,55 @@ export class BroadcastService {
               },
             },
           });
-          console.log(
-            `[BroadcastService] FCM push delivered to user ${userId}`,
-          );
+          this.logger.log(`FCM push delivered to user ${userId}`);
         }
-      } catch (fcmError) {
-        // Log FCM errors without blocking the rest of the flow
-        console.error(
-          `[BroadcastService] FCM push failed for user ${userId}:`,
-          fcmError,
+      } catch (fcmError: unknown) {
+        this.logger.error(
+          `FCM push failed for user ${userId}: ${this.formatError(fcmError)}`,
         );
       }
 
       return { success: true, id: saved.id };
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Unknown error';
-      console.error('Targeted Dispatch Error:', msg);
+      const msg = this.formatError(error);
+      this.logger.error(`Targeted Dispatch Error: ${msg}`);
       throw new InternalServerErrorException(
         `Could not dispatch targeted message: ${msg}`,
       );
     }
   }
 
-  /**
-   * FINALIZED FETCH LOGIC
-   * Separates Investor, Partner, and Targeted broadcasts strictly.
-   */
   async getRecent(
     limit: number = 20,
     userId?: string,
     role?: string,
   ): Promise<Broadcast[]> {
     if (userId) {
-      // 1. Start with the two targets everyone sees: ALL and their OWN private messages
-      const conditions: any[] = [
+      const conditions: FindOptionsWhere<Broadcast>[] = [
         { target: BroadcastTarget.ALL },
         { target: BroadcastTarget.TARGETED, adminId: userId },
       ];
 
-      // 2. ONLY add Investor broadcasts if the user IS an investor
       if (role?.toLowerCase().includes('investor')) {
         conditions.push({ target: BroadcastTarget.INVESTORS });
       }
 
-      // 3. ONLY add Partner broadcasts if the user IS a partner
       if (role?.toLowerCase().includes('partner')) {
         conditions.push({ target: BroadcastTarget.PARTNERS });
       }
 
       return this.broadcastRepo.find({
         where: conditions,
-        order: { createdAt: 'DESC' } as any,
+        order: { createdAt: 'DESC' },
         take: limit,
       });
     }
 
-    // Admin Dashboard view: Exclude private messages
     return this.broadcastRepo.find({
       where: {
         target: Not(BroadcastTarget.TARGETED),
       },
-      order: { createdAt: 'DESC' } as any,
+      order: { createdAt: 'DESC' },
       take: limit,
     });
   }

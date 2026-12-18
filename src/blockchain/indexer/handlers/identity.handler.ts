@@ -3,11 +3,19 @@ import { DataSource } from 'typeorm';
 import { ethers } from 'ethers';
 import { User } from '../../../user/user.entity';
 
+interface UserWithOptionalFreeze extends User {
+  isFrozen?: boolean;
+}
+
 @Injectable()
 export class IdentityEventHandler {
   private readonly logger = new Logger(IdentityEventHandler.name);
 
   constructor(private readonly dataSource: DataSource) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private normalizeWallet(address: string): string {
     try {
@@ -56,10 +64,11 @@ export class IdentityEventHandler {
       this.logger.log(
         `Synced IdentityUpdated for wallet ${user.walletAddress || investorWallet} -> isVerified: ${isVerified} (Tx: ${txHash})`,
       );
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const stack = error instanceof Error ? error.stack : undefined;
       this.logger.error(
-        `Failed to handle IdentityUpdated event for wallet ${investorWallet}: ${error.message}`,
-        error.stack,
+        `Failed to handle IdentityUpdated event for wallet ${investorWallet}: ${this.formatError(error)}`,
+        stack,
       );
     }
   }
@@ -72,7 +81,9 @@ export class IdentityEventHandler {
     const userRepository = this.dataSource.getRepository(User);
 
     try {
-      const user = await this.findUserByWallet(investorWallet);
+      const user = (await this.findUserByWallet(
+        investorWallet,
+      )) as UserWithOptionalFreeze | null;
 
       if (!user) {
         this.logger.warn(
@@ -81,17 +92,18 @@ export class IdentityEventHandler {
         return;
       }
 
-      if ('isFrozen' in user && (user as any).isFrozen !== isFrozen) {
-        (user as any).isFrozen = isFrozen;
+      if ('isFrozen' in user && user.isFrozen !== isFrozen) {
+        user.isFrozen = isFrozen;
         await userRepository.save(user);
         this.logger.log(
           `Synced IdentityFreezeToggled for wallet ${user.walletAddress || investorWallet} -> isFrozen: ${isFrozen} (Tx: ${txHash})`,
         );
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const stack = error instanceof Error ? error.stack : undefined;
       this.logger.error(
-        `Failed to handle IdentityFreezeToggled event for wallet ${investorWallet}: ${error.message}`,
-        error.stack,
+        `Failed to handle IdentityFreezeToggled event for wallet ${investorWallet}: ${this.formatError(error)}`,
+        stack,
       );
     }
   }

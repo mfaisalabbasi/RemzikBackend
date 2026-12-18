@@ -28,6 +28,21 @@ interface PartnerScope {
   orgRole: OrganizationRole | null;
 }
 
+interface UpdatePartnerProfileInput {
+  name?: string;
+  address?: string;
+  avatar?: string;
+}
+
+interface BusinessDocsFiles {
+  crDocument?: Express.Multer.File[];
+  taxDocument?: Express.Multer.File[];
+}
+
+type AssetWithValuation = Asset & {
+  totalValue?: number | string | null;
+};
+
 const PARTNER_PROFILE_EDITOR_ROLES: OrganizationRole[] = [
   OrganizationRole.ORG_ADMIN,
   OrganizationRole.COMPLIANCE,
@@ -58,6 +73,10 @@ export class PartnerService {
     private readonly orgService: OrganizationService,
     private readonly auditService: OrganizationAuditService,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private async resolvePartnerScope(
     userId: string,
@@ -107,7 +126,7 @@ export class PartnerService {
     orgRole: OrganizationRole | null,
     allowed: OrganizationRole[],
     actionLabel: string,
-  ) {
+  ): void {
     if (orgRole && !allowed.includes(orgRole)) {
       throw new ForbiddenException(
         `Role ${orgRole} cannot ${actionLabel}. Required: ${allowed.join(', ')}.`,
@@ -118,7 +137,7 @@ export class PartnerService {
   private async findScopedAssetsForProfile(
     profile: PartnerProfile | null,
     organizationId: string | null,
-  ): Promise<Asset[]> {
+  ): Promise<AssetWithValuation[]> {
     if (organizationId && profile) {
       return this.assetRepo.find({
         where: [
@@ -165,7 +184,7 @@ export class PartnerService {
     const profile = repo.create({
       companyName: dto.companyName,
       status: PartnerStatus.PENDING,
-      user: { id: userId },
+      user: { id: userId } as User,
     });
 
     const savedProfile = await repo.save(profile);
@@ -180,9 +199,9 @@ export class PartnerService {
           legalName: dto.companyName,
           tradingName: dto.companyName,
         });
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.warn(
-          `Could not auto-provision organization for partner ${userId}: ${err instanceof Error ? err.message : err}`,
+          `Could not auto-provision organization for partner ${userId}: ${this.formatError(err)}`,
         );
       }
     }
@@ -198,8 +217,10 @@ export class PartnerService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send partner creation notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send partner creation notification: ${this.formatError(err)}`,
+      );
     }
 
     return savedProfile;
@@ -260,7 +281,10 @@ export class PartnerService {
     return saved;
   }
 
-  async updateStatus(id: string, status: PartnerStatus) {
+  async updateStatus(
+    id: string,
+    status: PartnerStatus,
+  ): Promise<PartnerProfile> {
     const partner = await this.partnerRepo.findOne({
       where: { id },
       relations: ['user'],
@@ -281,7 +305,7 @@ export class PartnerService {
     return saved;
   }
 
-  async approve(partnerId: string) {
+  async approve(partnerId: string): Promise<void> {
     const partner = await this.partnerRepo.findOne({
       where: { id: partnerId },
       relations: ['user'],
@@ -303,15 +327,15 @@ export class PartnerService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send partner approval notification: ${err}`,
+          `Failed to send partner approval notification: ${this.formatError(err)}`,
         );
       }
     }
   }
 
-  async reject(partnerId: string, reason?: string) {
+  async reject(partnerId: string, reason?: string): Promise<void> {
     const partner = await this.partnerRepo.findOne({
       where: { id: partnerId },
       relations: ['user'],
@@ -333,9 +357,9 @@ export class PartnerService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send partner rejection notification: ${err}`,
+          `Failed to send partner rejection notification: ${this.formatError(err)}`,
         );
       }
     }
@@ -364,9 +388,9 @@ export class PartnerService {
 
   async updateProfile(
     userId: string,
-    body: Record<string, any>,
+    body: UpdatePartnerProfileInput,
     requestedOrgId?: string,
-  ) {
+  ): Promise<{ message: string }> {
     const { user, profile, organizationId, orgRole } =
       await this.resolvePartnerScope(userId, requestedOrgId, {
         allowMemberWithoutPartnerProfile: true,
@@ -399,7 +423,7 @@ export class PartnerService {
         entityType: profile ? 'PartnerProfile' : 'User',
         entityId: profile?.id ?? userId,
         metadata: {
-          updatedFields: ['address', 'avatar', 'name'].filter(
+          updatedFields: (['address', 'avatar', 'name'] as const).filter(
             (k) => body[k] !== undefined,
           ),
         },
@@ -422,7 +446,7 @@ export class PartnerService {
 
     const totalAssets = assets.length;
     const totalFunding = assets.reduce(
-      (sum, a: any) => sum + (Number(a.totalValue) || 0),
+      (sum, a) => sum + (Number(a.totalValue) || 0),
       0,
     );
 
@@ -440,7 +464,7 @@ export class PartnerService {
     userId: string,
     file: Express.Multer.File,
     requestedOrgId?: string,
-  ) {
+  ): Promise<{ url: string }> {
     const { profile, organizationId, orgRole } = await this.resolvePartnerScope(
       userId,
       requestedOrgId,
@@ -460,13 +484,13 @@ export class PartnerService {
     const ext = file.originalname.split('.').pop();
     const safeName = `${uuid()}-${Date.now()}.${ext}`;
 
-    const cleanFile = {
+    const cleanFile: Express.Multer.File = {
       ...file,
       originalname: safeName,
     };
 
     const avatarUrl = await this.storageService.uploadFile(
-      cleanFile as Express.Multer.File,
+      cleanFile,
       'partner/avatars',
     );
 
@@ -492,10 +516,10 @@ export class PartnerService {
   }
 
   async countPartners(): Promise<number> {
-    return await this.partnerRepo.count();
+    return this.partnerRepo.count();
   }
 
-  async findAllPending() {
+  async findAllPending(): Promise<PartnerProfile[]> {
     return this.partnerRepo.find({
       where: {
         status: PartnerStatus.PENDING,
@@ -506,9 +530,9 @@ export class PartnerService {
 
   async uploadBusinessDocs(
     userId: string,
-    files: any,
+    files: BusinessDocsFiles,
     requestedOrgId?: string,
-  ) {
+  ): Promise<{ message: string; status: PartnerStatus }> {
     const { profile, organizationId, orgRole } = await this.resolvePartnerScope(
       userId,
       requestedOrgId,
@@ -543,8 +567,10 @@ export class PartnerService {
           'partners/tax',
         );
       }
-    } catch (error) {
-      throw new BadRequestException('Failed to upload documents to S3');
+    } catch (error: unknown) {
+      throw new BadRequestException(
+        `Failed to upload documents to S3: ${this.formatError(error)}`,
+      );
     }
 
     profile.commercialRegistration = crUrl;
@@ -579,9 +605,9 @@ export class PartnerService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send partner docs uploaded notification: ${err}`,
+        `Failed to send partner docs uploaded notification: ${this.formatError(err)}`,
       );
     }
 

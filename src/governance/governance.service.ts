@@ -5,9 +5,10 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { FindOptionsWhere, Repository } from 'typeorm';
 import { GovernanceProposal } from './governance.entity';
 import { Asset } from '../asset/asset.entity';
+import { AssetStatus } from '../asset/enums/asset-status.enum';
 import { InvestmentProduct } from '../asset/investment-product.entity';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { ethers } from 'ethers';
@@ -19,14 +20,18 @@ export class GovernanceService {
 
   constructor(
     @InjectRepository(GovernanceProposal)
-    private proposalRepo: Repository<GovernanceProposal>,
+    private readonly proposalRepo: Repository<GovernanceProposal>,
 
     @InjectRepository(Asset)
-    private assetRepo: Repository<Asset>,
+    private readonly assetRepo: Repository<Asset>,
 
-    private blockchainService: BlockchainService,
-    private notificationOrchestrator: NotificationOrchestrator,
+    private readonly blockchainService: BlockchainService,
+    private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private resolveProductAndGovernance(
     asset: Asset | null,
@@ -61,12 +66,27 @@ export class GovernanceService {
     };
   }
 
+  private isEnforcedPauseError(error: unknown): boolean {
+    const errObj = error as {
+      message?: string;
+      data?: string;
+      info?: { error?: { data?: string } };
+    };
+    const msg = errObj?.message || '';
+    return (
+      msg.includes('EnforcedPause') ||
+      msg.includes('0xd93c0665') ||
+      errObj?.data === '0xd93c0665' ||
+      errObj?.info?.error?.data === '0xd93c0665'
+    );
+  }
+
   async proposeAction(
     assetId: string,
     description: string,
     duration: number,
     productId?: string | null,
-  ) {
+  ): Promise<GovernanceProposal> {
     const cleanDescription = String(description || '').trim();
     const numericDuration = Number(duration);
 
@@ -122,9 +142,12 @@ export class GovernanceService {
 
       for (const log of receipt.logs) {
         try {
-          const parsed = govContractInterface.parseLog(log as any);
+          const parsed = govContractInterface.parseLog({
+            topics: [...log.topics],
+            data: log.data,
+          });
           if (parsed?.name === 'ProposalCreated') {
-            onChainProposalId = Number(parsed.args.proposalId);
+            onChainProposalId = Number(parsed.args['proposalId']);
             break;
           }
         } catch {
@@ -138,7 +161,8 @@ export class GovernanceService {
           ['function proposalCount() view returns (uint256)'],
           this.blockchainService.getProvider(),
         );
-        onChainProposalId = Number(await govContract.proposalCount());
+        const countFn = govContract['proposalCount'] as () => Promise<bigint>;
+        onChainProposalId = Number(await countFn());
       }
 
       const savedProposal = await this.proposalRepo.save({
@@ -166,16 +190,17 @@ export class GovernanceService {
             },
           );
         }
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send proposal creation notification: ${err}`,
+          `Failed to send proposal creation notification: ${this.formatError(err)}`,
         );
       }
 
       return savedProposal;
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const msg = this.formatError(error);
       this.logger.error(
-        `Proposal creation failed for asset ${assetId}: ${error.message}`,
+        `Proposal creation failed for asset ${assetId}: ${msg}`,
       );
       if (
         error instanceof NotFoundException ||
@@ -184,7 +209,7 @@ export class GovernanceService {
         throw error;
       }
       throw new BadRequestException(
-        error.message || 'Failed to create governance proposal.',
+        msg || 'Failed to create governance proposal.',
       );
     }
   }
@@ -193,7 +218,7 @@ export class GovernanceService {
     assetId: string,
     proposalId: number,
     productId?: string | null,
-  ) {
+  ): Promise<{ success: boolean }> {
     const numericProposalId = Number(proposalId);
     if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
       throw new BadRequestException('Invalid proposal ID.');
@@ -227,7 +252,7 @@ export class GovernanceService {
         numericProposalId,
       );
 
-      const whereClause: any = {
+      const whereClause: FindOptionsWhere<GovernanceProposal> = {
         asset: { id: assetId },
         proposalId: numericProposalId,
       };
@@ -253,26 +278,23 @@ export class GovernanceService {
             },
           );
         }
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send proposal execution notification: ${err}`,
+          `Failed to send proposal execution notification: ${this.formatError(err)}`,
         );
       }
 
       return { success: true };
-    } catch (error: any) {
-      this.logger.error(
-        `Execution failed for asset ${assetId}: ${error.message}`,
-      );
+    } catch (error: unknown) {
+      const msg = this.formatError(error);
+      this.logger.error(`Execution failed for asset ${assetId}: ${msg}`);
       if (
         error instanceof NotFoundException ||
         error instanceof BadRequestException
       ) {
         throw error;
       }
-      throw new BadRequestException(
-        error.message || 'Failed to execute proposal.',
-      );
+      throw new BadRequestException(msg || 'Failed to execute proposal.');
     }
   }
 
@@ -280,7 +302,7 @@ export class GovernanceService {
     assetId: string,
     governanceAddress: string,
     productId?: string | null,
-  ) {
+  ): Promise<{ success: boolean; message?: string }> {
     if (!assetId || !governanceAddress) {
       throw new BadRequestException('Missing assetId or governanceAddress.');
     }
@@ -294,7 +316,7 @@ export class GovernanceService {
       throw new NotFoundException(`Asset ${assetId} not found.`);
     }
 
-    const proposalWhere: any = productId
+    const proposalWhere: FindOptionsWhere<GovernanceProposal> = productId
       ? { asset: { id: assetId }, productId }
       : { asset: { id: assetId } };
 
@@ -304,9 +326,10 @@ export class GovernanceService {
       await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
 
       if (!productId) {
-        await this.assetRepo.update({ id: assetId }, {
-          status: 'LIQUIDATED',
-        } as any);
+        await this.assetRepo.update(
+          { id: assetId },
+          { status: 'LIQUIDATED' as AssetStatus },
+        );
       }
 
       try {
@@ -324,27 +347,25 @@ export class GovernanceService {
             },
           );
         }
-      } catch (err) {
-        this.logger.error(`Failed to send liquidation notification: ${err}`);
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send liquidation notification: ${this.formatError(err)}`,
+        );
       }
 
       return { success: true };
-    } catch (error: any) {
-      if (
-        error.message?.includes('EnforcedPause') ||
-        error.message?.includes('0xd93c0665') ||
-        error.data === '0xd93c0665' ||
-        error?.info?.error?.data === '0xd93c0665'
-      ) {
+    } catch (error: unknown) {
+      if (this.isEnforcedPauseError(error)) {
         this.logger.warn(
           `Asset ${assetId} is already paused/liquidated on-chain. Syncing local database state...`,
         );
 
         await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
         if (!productId) {
-          await this.assetRepo.update({ id: assetId }, {
-            status: 'LIQUIDATED',
-          } as any);
+          await this.assetRepo.update(
+            { id: assetId },
+            { status: 'LIQUIDATED' as AssetStatus },
+          );
         }
 
         return {
@@ -353,18 +374,15 @@ export class GovernanceService {
         };
       }
 
-      this.logger.error(
-        `Liquidation failed for asset ${assetId}: ${error.message}`,
-      );
+      const msg = this.formatError(error);
+      this.logger.error(`Liquidation failed for asset ${assetId}: ${msg}`);
       if (
         error instanceof NotFoundException ||
         error instanceof BadRequestException
       ) {
         throw error;
       }
-      throw new BadRequestException(
-        error.message || 'Failed to trigger liquidation.',
-      );
+      throw new BadRequestException(msg || 'Failed to trigger liquidation.');
     }
   }
 }

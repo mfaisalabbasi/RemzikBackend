@@ -9,13 +9,56 @@ import { Repository, EntityManager } from 'typeorm';
 import { InvestorProfile } from './investor.entity';
 import { User } from '../user/user.entity';
 import { Ownership } from '../ownership/ownership.entity';
-import { Distribution } from '../distribution/distribution.entity';
+import {
+  Distribution,
+  DistributionMode,
+} from '../distribution/distribution.entity';
+import type { InvestmentProduct } from '../asset/investment-product.entity';
 import { WalletService } from 'src/wallet/wallet.service';
 import { InvestmentService } from 'src/investment/investment.service';
 import { InvestmentStatus } from 'src/investment/enums/investment-status.enum';
 import { LedgerService } from 'src/ledger/ledger.service';
 import { TradeService } from 'src/secondary-market/trade/trade.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
+
+interface AssetLike {
+  title?: string;
+  image?: string;
+  imageUrl?: string;
+  tokenAddress?: string;
+  products?: Array<{
+    id: string;
+    productName?: string;
+    tokenAddress?: string | null;
+    unitPrice?: number | string | null;
+    expectedYield?: number | string | null;
+    createdAt: Date | string;
+  }>;
+}
+
+interface OwnershipWithPricing extends Ownership {
+  avgPrice?: number | string | null;
+}
+
+type DistributionWithRelations = Omit<Distribution, 'product'> & {
+  product?: Partial<InvestmentProduct> | null;
+  productId?: string | null;
+};
+
+export interface ActivityItem {
+  title: string;
+  date: Date | string | number;
+  amount: number;
+  status: string;
+  type: 'PRIMARY' | 'SECONDARY';
+}
+
+export interface InvestorDashboardResponse {
+  walletBalance: number | string;
+  portfolioValue: number;
+  activeInvestments: number;
+  recentActivity: ActivityItem[];
+}
 
 @Injectable()
 export class InvestorService {
@@ -38,6 +81,19 @@ export class InvestorService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  private toTimestamp(value: unknown): number {
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === 'string' || typeof value === 'number') {
+      const parsed = new Date(value).getTime();
+      return Number.isNaN(parsed) ? 0 : parsed;
+    }
+    return 0;
+  }
+
   async getSecondaryMarketPositions(userId: string) {
     const profile = await this.investorRepo.findOne({
       where: { user: { id: userId } },
@@ -53,7 +109,9 @@ export class InvestorService {
     return holdings
       .filter((h) => Number(h.units) > 0)
       .map((h) => {
-        const products = h.asset?.products || [];
+        const asset = h.asset as AssetLike | undefined;
+        const holding = h as OwnershipWithPricing;
+        const products = asset?.products || [];
         const matchedProduct =
           h.product ||
           (h.productId ? products.find((p) => p.id === h.productId) : null) ||
@@ -63,30 +121,27 @@ export class InvestorService {
           .filter((p) => Boolean(p.tokenAddress))
           .sort(
             (a, b) =>
-              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+              this.toTimestamp(b.createdAt) - this.toTimestamp(a.createdAt),
           )[0];
 
         const resolvedProduct = matchedProduct || latestTokenized || null;
-        const unitPrice = Number((resolvedProduct as any)?.unitPrice ?? 0);
-        const avgPrice = Number((h as any).avgPrice ?? unitPrice ?? 0);
+        const unitPrice = Number(resolvedProduct?.unitPrice ?? 0);
+        const avgPrice = Number(holding.avgPrice ?? unitPrice ?? 0);
 
         return {
           id: h.id,
           assetId: h.assetId,
           productId: matchedProduct?.id ?? h.productId ?? null,
           productName: matchedProduct?.productName ?? null,
-          assetTitle: h.asset?.title || 'Real Estate Unit',
-          image:
-            (h.asset as any).image ||
-            (h.asset as any).imageUrl ||
-            '/slider/real-estate.jpg',
+          assetTitle: asset?.title || 'Real Estate Unit',
+          image: asset?.image || asset?.imageUrl || '/slider/real-estate.jpg',
           quantity: Number(h.units),
           avgPrice,
           currentPrice: unitPrice || avgPrice,
           pnl: 0,
           tokenAddress:
             matchedProduct?.tokenAddress ||
-            (h.asset as any)?.tokenAddress ||
+            asset?.tokenAddress ||
             latestTokenized?.tokenAddress ||
             '',
           product: matchedProduct
@@ -118,7 +173,6 @@ export class InvestorService {
     const profile = repo.create({ user: { id: userId } as User });
     const savedProfile = await repo.save(profile);
 
-    // 🛡️ NOTIFICATION: Inform investor profile created
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -130,9 +184,9 @@ export class InvestorService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send investor profile creation notification: ${err}`,
+        `Failed to send investor profile creation notification: ${this.formatError(err)}`,
       );
     }
 
@@ -155,13 +209,15 @@ export class InvestorService {
       where: { user: { id: userId } },
     });
 
-    const distRecords = profileRecord
-      ? await this.distributionRepo.find({
-          where: { investor: { id: profileRecord.id } },
-          relations: ['asset', 'product'],
-          order: { createdAt: 'DESC' },
-        })
-      : [];
+    const distRecords = (
+      profileRecord
+        ? await this.distributionRepo.find({
+            where: { investor: { id: profileRecord.id } },
+            relations: ['asset', 'product'],
+            order: { createdAt: 'DESC' },
+          })
+        : []
+    ) as DistributionWithRelations[];
 
     const confirmed = investments.filter(
       (inv) => inv.status === InvestmentStatus.CONFIRMED,
@@ -180,10 +236,11 @@ export class InvestorService {
       totalInvested,
       portfolioValue: totalInvested,
       activeInvestments: investments.length,
-      investments: investments.map((inv: any) => {
-        const invAssetId = inv.asset?.id || inv.assetId;
+      investments: investments.map((inv) => {
+        const invAsset = inv.asset as (AssetLike & { id?: string }) | undefined;
+        const invAssetId = invAsset?.id || (inv.assetId as string | undefined);
         const matchingDist = distRecords.find(
-          (d: any) =>
+          (d) =>
             d.distributionMode === 'ON_CHAIN' &&
             d.status !== 'PAID' &&
             ((invAssetId && d.asset?.id === invAssetId) ||
@@ -204,18 +261,18 @@ export class InvestorService {
 
         const resolvedStatus = effectiveDist?.status || inv.status;
 
-        const products = Array.isArray(inv.asset?.products)
-          ? inv.asset.products
+        const products = Array.isArray(invAsset?.products)
+          ? invAsset.products
           : [];
         const matchedProduct =
-          inv.product ||
-          (matchingDist as any)?.product ||
+          (inv.product as Partial<InvestmentProduct> | undefined) ||
+          matchingDist?.product ||
           (inv.productId
-            ? products.find((p: any) => p.id === inv.productId)
+            ? products.find((p) => p.id === inv.productId)
             : null) ||
           (inv.expectedTokenAddress
             ? products.find(
-                (p: any) =>
+                (p) =>
                   p.tokenAddress &&
                   p.tokenAddress.toLowerCase() ===
                     String(inv.expectedTokenAddress).toLowerCase(),
@@ -226,7 +283,7 @@ export class InvestorService {
         const productId =
           matchedProduct?.id ??
           inv.productId ??
-          (matchingDist as any)?.productId ??
+          matchingDist?.productId ??
           null;
         const trancheName =
           matchedProduct?.productName ??
@@ -240,11 +297,11 @@ export class InvestorService {
           productId,
           productName: trancheName,
           trancheName,
-          assetTitle: inv.assetTitle || inv.asset?.title || 'Asset',
+          assetTitle: inv.assetTitle || invAsset?.title || 'Asset',
           amountInvested: Number(inv.amount),
           status: resolvedStatus,
           distStatus: resolvedStatus,
-          image: inv.image || inv.asset?.imageUrl || '/slider/real-estate.jpg',
+          image: inv.image || invAsset?.imageUrl || '/slider/real-estate.jpg',
           roi: matchedProduct?.expectedYield ?? inv.roi,
           batchId: effectiveDist?.batchId || inv.batchId || undefined,
           distributionMode:
@@ -276,11 +333,10 @@ export class InvestorService {
     });
 
     if (profile && data.distributionMode) {
-      profile.distributionMode = data.distributionMode as any;
+      profile.distributionMode = data.distributionMode as DistributionMode;
       await this.investorRepo.save(profile);
     }
 
-    // 🛡️ NOTIFICATION: Inform investor profile updated
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -293,9 +349,9 @@ export class InvestorService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send investor profile update notification: ${err}`,
+        `Failed to send investor profile update notification: ${this.formatError(err)}`,
       );
     }
 
@@ -305,7 +361,7 @@ export class InvestorService {
     };
   }
 
-  async getDashboard(userId: string) {
+  async getDashboard(userId: string): Promise<InvestorDashboardResponse> {
     const wallet = await this.walletService.getWallet(userId);
     const investments = await this.investmentService.getMyInvestments(userId);
     const trades = await this.tradeService.getUserTrades(userId);
@@ -314,15 +370,15 @@ export class InvestorService {
       (inv) => inv.status === InvestmentStatus.CONFIRMED,
     );
 
-    const investmentActivity = investments.map((inv) => ({
-      title: `Investment: ${inv.asset?.title || 'Asset'}`,
-      date: inv.createdAt,
+    const investmentActivity: ActivityItem[] = investments.map((inv) => ({
+      title: `Investment: ${inv.asset?.title || inv.assetTitle || 'Asset'}`,
+      date: inv.createdAt ?? inv.date ?? 0,
       amount: -Number(inv.amount),
       status: inv.status,
       type: 'PRIMARY',
     }));
 
-    const tradeActivity = trades.map((trade) => {
+    const tradeActivity: ActivityItem[] = trades.map((trade) => {
       const isBuyer = trade.buyer.user.id === userId;
       return {
         title: isBuyer
@@ -336,7 +392,7 @@ export class InvestorService {
     });
 
     const allActivity = [...investmentActivity, ...tradeActivity]
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .sort((a, b) => this.toTimestamp(b.date) - this.toTimestamp(a.date))
       .slice(0, 5);
 
     return {

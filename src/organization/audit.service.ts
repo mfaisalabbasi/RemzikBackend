@@ -22,6 +22,10 @@ export class OrganizationAuditService {
     private readonly auditRepo: Repository<OrganizationAuditLog>,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async record(input: RecordAuditInput): Promise<void> {
     try {
       const entry = this.auditRepo.create({
@@ -34,12 +38,9 @@ export class OrganizationAuditService {
         metadata: input.metadata ?? null,
       });
       await this.auditRepo.save(entry);
-    } catch (err) {
-      // Never break a primary business transaction if audit logging encounters a non-fatal error,
-      // but always log loudly for observability.
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to write audit log [${input.action}] for org ${input.organizationId}`,
-        err as Error,
+        `Failed to write audit log [${input.action}] for org ${input.organizationId}: ${this.formatError(err)}`,
       );
     }
   }

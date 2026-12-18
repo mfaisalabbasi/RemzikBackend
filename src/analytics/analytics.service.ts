@@ -3,6 +3,7 @@ import { AssetService } from 'src/asset/asset.service';
 import { InvestmentService } from 'src/investment/investment.service';
 import { PartnerService } from 'src/partner/partner.service';
 import { WithdrawalService } from 'src/finance/withdrawal/withdrawal.service';
+
 @Injectable()
 export class AnalyticsService {
   constructor(
@@ -12,32 +13,48 @@ export class AnalyticsService {
     private readonly partnerService: PartnerService,
   ) {}
 
-  // Get analytics for a user
   async getUserAnalytics(userId: string) {
-    const investments = await this.investmentService.getByUser(userId);
-    const payouts = await this.withdrawalService.getByUser(userId);
+    const [investments, payouts] = await Promise.all([
+      this.investmentService.getByUser(userId),
+      this.withdrawalService.getByUser(userId),
+    ]);
+
+    const totalInvested = investments.reduce(
+      (sum, inv) => sum + (Number(inv.amount) || 0),
+      0,
+    );
+    const totalPayouts = payouts.reduce(
+      (sum, p) => sum + (Number(p.amount) || 0),
+      0,
+    );
 
     return {
-      totalInvested: investments.reduce(
-        (sum, inv) => sum + Number(inv.amount),
-        0,
-      ),
-      totalPayouts: payouts.reduce((sum, p) => sum + Number(p.amount), 0),
+      totalInvested,
+      totalPayouts,
     };
   }
 
-  // Get analytics for a partner
   async getPartnerAnalytics(partnerId: string) {
     const assets = await this.assetService.getByPartner(partnerId);
 
+    const perAssetTotals = await Promise.all(
+      assets.map(async (asset) => {
+        const [raised, distributed] = await Promise.all([
+          this.investmentService.getTotalByAsset(asset.id),
+          this.withdrawalService.getTotalByAsset(asset.id),
+        ]);
+        return {
+          raised: Number(raised) || 0,
+          distributed: Number(distributed) || 0,
+        };
+      }),
+    );
+
     let totalRaised = 0;
     let totalDistributed = 0;
-
-    for (const asset of assets) {
-      totalRaised += await this.investmentService.getTotalByAsset(asset.id);
-      totalDistributed += await this.withdrawalService.getTotalByAsset(
-        asset.id,
-      );
+    for (const item of perAssetTotals) {
+      totalRaised += item.raised;
+      totalDistributed += item.distributed;
     }
 
     return {
@@ -47,15 +64,20 @@ export class AnalyticsService {
     };
   }
 
-  // Admin-wide analytics
   async getAdminAnalytics() {
+    const [totalAUM, investorCount, partnerCount, liveAssets] =
+      await Promise.all([
+        this.investmentService.getTotalInvested(),
+        this.investmentService.countUniqueInvestors(),
+        this.partnerService.countPartners(),
+        this.assetService.countAssets(),
+      ]);
+
     return {
-      // AUM: Total amount invested across the entire system
-      totalAUM: await this.investmentService.getTotalInvested(),
-      // Counts from respective services
-      investorCount: await this.investmentService.countUniqueInvestors(),
-      partnerCount: await this.partnerService.countPartners(), // Ensure partnerService is injected
-      liveAssets: await this.assetService.countAssets(),
+      totalAUM,
+      investorCount,
+      partnerCount,
+      liveAssets,
     };
   }
 }

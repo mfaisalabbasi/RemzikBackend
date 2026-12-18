@@ -32,6 +32,10 @@ export class KycService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async submitKyc(
     userId: string,
     dto: SubmitKycDto,
@@ -84,7 +88,6 @@ export class KycService {
 
     const savedKyc = await this.kycRepo.save(kyc);
 
-    // 🛡️ NOTIFICATION: Inform user that KYC was submitted
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -96,8 +99,10 @@ export class KycService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send KYC submission notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send KYC submission notification: ${this.formatError(err)}`,
+      );
     }
 
     return savedKyc;
@@ -125,7 +130,7 @@ export class KycService {
     return updatedKyc;
   }
 
-  async approve(kycId: string) {
+  async approve(kycId: string): Promise<void> {
     const kyc = await this.kycRepo.findOne({
       where: { id: kycId },
       relations: ['user'],
@@ -138,7 +143,6 @@ export class KycService {
     kyc.status = KycStatus.APPROVED;
     await this.kycRepo.save(kyc);
 
-    // 🛡️ NOTIFICATION: Inform user of KYC approval
     if (kyc.user) {
       try {
         await this.notificationOrchestrator.buildAndSave(
@@ -151,13 +155,15 @@ export class KycService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
-        this.logger.error(`Failed to send KYC approval notification: ${err}`);
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send KYC approval notification: ${this.formatError(err)}`,
+        );
       }
     }
   }
 
-  async reject(kycId: string, reason: string) {
+  async reject(kycId: string, reason: string): Promise<void> {
     const kyc = await this.kycRepo.findOne({
       where: { id: kycId },
       relations: ['user'],
@@ -172,7 +178,6 @@ export class KycService {
 
     await this.kycRepo.save(kyc);
 
-    // 🛡️ NOTIFICATION: Inform user of KYC rejection
     if (kyc.user) {
       try {
         await this.notificationOrchestrator.buildAndSave(
@@ -185,13 +190,15 @@ export class KycService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
-        this.logger.error(`Failed to send KYC rejection notification: ${err}`);
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send KYC rejection notification: ${this.formatError(err)}`,
+        );
       }
     }
   }
 
-  async findAllPending() {
+  async findAllPending(): Promise<KycProfile[]> {
     return this.kycRepo.find({
       where: {
         status: KycStatus.PENDING,

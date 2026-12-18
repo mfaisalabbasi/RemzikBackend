@@ -50,6 +50,7 @@ import {
 @Injectable()
 export class AdminService {
   private readonly logger = new Logger(AdminService.name);
+  private readonly mutex = new Mutex();
 
   constructor(
     private readonly partnerService: PartnerService,
@@ -84,7 +85,9 @@ export class AdminService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  private readonly mutex = new Mutex();
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private async syncLinkedOrganization(
     manager: EntityManager,
@@ -180,16 +183,18 @@ export class AdminService {
       this.assetService.findAllPending(),
     ]);
     const queue: UrgentTask[] = [];
-    pendingKyc.forEach((item: any) => {
+
+    for (const item of pendingKyc) {
       queue.push({
         id: item.id,
         type: 'KYC',
-        title: `KYC Review: ${item.user?.fullName || 'New User'}`,
+        title: `KYC Review: ${item.user?.name || 'New User'}`,
         priority: 'HIGH',
         createdAt: item.createdAt,
       });
-    });
-    pendingPartners.forEach((item: any) => {
+    }
+
+    for (const item of pendingPartners) {
       queue.push({
         id: item.id,
         type: 'PARTNER',
@@ -197,8 +202,9 @@ export class AdminService {
         priority: 'MEDIUM',
         createdAt: item.createdAt,
       });
-    });
-    pendingAssets.forEach((item: any) => {
+    }
+
+    for (const item of pendingAssets) {
       queue.push({
         id: item.id,
         type: 'ASSET_REVIEW',
@@ -206,8 +212,12 @@ export class AdminService {
         priority: 'CRITICAL',
         createdAt: item.createdAt,
       });
-    });
-    return queue.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    }
+
+    return queue.sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
   }
 
   async handleKycAction(dto: AdminActionDto, adminId: string) {
@@ -275,7 +285,9 @@ export class AdminService {
           },
         );
       } catch (err) {
-        this.logger.error(`Failed to send KYC status notification: ${err}`);
+        this.logger.error(
+          `Failed to send KYC status notification: ${this.formatError(err)}`,
+        );
       }
     }
   }
@@ -285,8 +297,9 @@ export class AdminService {
       where: { id: investorProfileId },
       relations: ['user'],
     });
-    if (!profile || !profile.user)
+    if (!profile || !profile.user) {
       throw new BadRequestException('Profile or User not found');
+    }
 
     if (profile.user.walletAddress) {
       await this.blockchainService.registerIdentity(
@@ -340,7 +353,9 @@ export class AdminService {
         },
       );
     } catch (err) {
-      this.logger.error(`Failed to send KYC approval notification: ${err}`);
+      this.logger.error(
+        `Failed to send KYC approval notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
@@ -351,7 +366,9 @@ export class AdminService {
       where: { id },
       relations: ['user'],
     });
-    if (!profile) throw new BadRequestException('Profile not found');
+    if (!profile || !profile.user) {
+      throw new BadRequestException('Profile or User not found');
+    }
 
     const nextActiveState = !profile.user.isActive;
 
@@ -412,7 +429,9 @@ export class AdminService {
         },
       );
     } catch (err) {
-      this.logger.error(`Failed to send account status notification: ${err}`);
+      this.logger.error(
+        `Failed to send account status notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
@@ -423,8 +442,9 @@ export class AdminService {
       where: { id: investorProfileId },
       relations: ['user'],
     });
-    if (!profile || !profile.user)
+    if (!profile || !profile.user) {
       throw new BadRequestException('Profile or User not found');
+    }
 
     if (profile.user.walletAddress) {
       await this.blockchainService.registerIdentity(
@@ -467,7 +487,9 @@ export class AdminService {
         },
       );
     } catch (err) {
-      this.logger.error(`Failed to send KYC rejection notification: ${err}`);
+      this.logger.error(
+        `Failed to send KYC rejection notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
@@ -480,11 +502,13 @@ export class AdminService {
     });
 
     await this.dataSource.transaction(async (manager) => {
-      if (dto.action === AdminAction.APPROVE)
+      if (dto.action === AdminAction.APPROVE) {
         await this.partnerService.approve(dto.targetId);
+      }
       if (dto.action === AdminAction.REJECT) {
-        if (!dto.reason)
+        if (!dto.reason) {
           throw new BadRequestException('Rejection reason is required');
+        }
         await this.partnerService.reject(dto.targetId, dto.reason);
       }
 
@@ -532,7 +556,9 @@ export class AdminService {
           },
         );
       } catch (err) {
-        this.logger.error(`Failed to send partner action notification: ${err}`);
+        this.logger.error(
+          `Failed to send partner action notification: ${this.formatError(err)}`,
+        );
       }
     }
   }
@@ -544,10 +570,12 @@ export class AdminService {
     });
 
     await this.dataSource.transaction(async (manager) => {
-      if (dto.action === AdminAction.APPROVE)
+      if (dto.action === AdminAction.APPROVE) {
         await this.assetService.approve(dto.targetId);
-      if (dto.action === AdminAction.FREEZE)
+      }
+      if (dto.action === AdminAction.FREEZE) {
         await this.assetService.freeze(dto.targetId);
+      }
 
       await this.auditService.log(
         {
@@ -576,7 +604,9 @@ export class AdminService {
           },
         );
       } catch (err) {
-        this.logger.error(`Failed to send asset action notification: ${err}`);
+        this.logger.error(
+          `Failed to send asset action notification: ${this.formatError(err)}`,
+        );
       }
     }
   }
@@ -604,30 +634,35 @@ export class AdminService {
   }
 
   async getInvestorsList() {
-    const profiles = await this.investorRepo.find({
-      relations: ['user'],
-      order: { createdAt: 'DESC' },
-    });
-    return Promise.all(
-      profiles.map(async (profile) => {
-        const investmentSum = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('SUM(inv.amount)', 'total')
-          .where('inv.investorId = :id', { id: profile.id })
-          .andWhere('inv.status = :status', {
-            status: InvestmentStatus.CONFIRMED,
-          })
-          .getRawOne();
-        return {
-          id: profile.id,
-          name: profile.user?.name || 'Unknown User',
-          email: profile.user?.email,
-          status: profile.user?.isVerified ? 'Approved' : 'Pending',
-          totalAum: parseFloat(investmentSum?.total || '0'),
-          joinedAt: profile.createdAt,
-        };
+    const [profiles, sums] = await Promise.all([
+      this.investorRepo.find({
+        relations: ['user'],
+        order: { createdAt: 'DESC' },
       }),
-    );
+      this.investmentRepo
+        .createQueryBuilder('inv')
+        .select('inv.investorId', 'investorId')
+        .addSelect('SUM(inv.amount)', 'total')
+        .where('inv.status = :status', { status: InvestmentStatus.CONFIRMED })
+        .groupBy('inv.investorId')
+        .getRawMany<{ investorId: string; total: string }>(),
+    ]);
+
+    const sumMap = new Map<string, number>();
+    for (const row of sums) {
+      if (row.investorId) {
+        sumMap.set(String(row.investorId), parseFloat(row.total || '0') || 0);
+      }
+    }
+
+    return profiles.map((profile) => ({
+      id: profile.id,
+      name: profile.user?.name || 'Unknown User',
+      email: profile.user?.email,
+      status: profile.user?.isVerified ? 'Approved' : 'Pending',
+      totalAum: sumMap.get(String(profile.id)) ?? 0,
+      joinedAt: profile.createdAt,
+    }));
   }
 
   async getInvestorDetail(id: string) {
@@ -643,10 +678,11 @@ export class AdminService {
       });
     }
 
-    if (!investorProfile || !investorProfile.user)
+    if (!investorProfile || !investorProfile.user) {
       throw new BadRequestException(
         'Investor profile or linked user not found',
       );
+    }
 
     const mainUserId = investorProfile.user.id;
 
@@ -663,18 +699,20 @@ export class AdminService {
       }),
     ]);
 
+    const outflowTypes = new Set<LedgerType>([
+      LedgerType.DEBIT,
+      LedgerType.WITHDRAWAL_REQUEST,
+      LedgerType.WITHDRAWAL_PAID,
+    ]);
+    const outflowSources = new Set<LedgerSource>([
+      LedgerSource.ASSET_INVESTMENT,
+      LedgerSource.SECONDARY_MARKET_BUY,
+      LedgerSource.ESCROW_LOCK,
+    ]);
+
     const ledger = history.map((entry) => {
       const isOutflow =
-        [
-          LedgerType.DEBIT,
-          LedgerType.WITHDRAWAL_REQUEST,
-          LedgerType.WITHDRAWAL_PAID,
-        ].includes(entry.type as any) ||
-        [
-          LedgerSource.ASSET_INVESTMENT,
-          LedgerSource.SECONDARY_MARKET_BUY,
-          LedgerSource.ESCROW_LOCK,
-        ].includes(entry.source as any);
+        outflowTypes.has(entry.type) || outflowSources.has(entry.source);
 
       return {
         id: entry.id,
@@ -723,7 +761,7 @@ export class AdminService {
     });
   }
 
-  async getPartnerDetail(id: string): Promise<any> {
+  async getPartnerDetail(id: string) {
     const partner = await this.partnerRepo.findOne({
       where: { id },
       relations: ['user', 'user.kyc', 'assets'],
@@ -737,7 +775,7 @@ export class AdminService {
       .where('asset.partnerId = :partnerId', { partnerId: id })
       .andWhere('inv.status = :status', { status: InvestmentStatus.CONFIRMED })
       .select('COUNT(DISTINCT inv.investorId)', 'count')
-      .getRawOne();
+      .getRawOne<{ count: string }>();
 
     return {
       ...partner,
@@ -764,8 +802,9 @@ export class AdminService {
       where: { id },
       relations: ['user'],
     });
-    if (!partner || !partner.user)
+    if (!partner || !partner.user) {
       throw new NotFoundException('Partner or User not found');
+    }
 
     const formattedStatus = status.toUpperCase();
 
@@ -822,7 +861,9 @@ export class AdminService {
         },
       );
     } catch (err) {
-      this.logger.error(`Failed to send partner status notification: ${err}`);
+      this.logger.error(
+        `Failed to send partner status notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
@@ -856,8 +897,9 @@ export class AdminService {
     if (!asset) throw new NotFoundException(`Asset record ${id} not found.`);
 
     if (status === AssetStatus.REJECTED) {
-      if (!rejectionReason)
+      if (!rejectionReason) {
         throw new BadRequestException('Rejection reason mandatory.');
+      }
       asset.rejectionReason = rejectionReason;
     }
 
@@ -910,7 +952,9 @@ export class AdminService {
           },
         );
       } catch (err) {
-        this.logger.error(`Failed to send asset status notification: ${err}`);
+        this.logger.error(
+          `Failed to send asset status notification: ${this.formatError(err)}`,
+        );
       }
     }
 
@@ -973,8 +1017,9 @@ export class AdminService {
       where: { id: partnerId },
       relations: ['user'],
     });
-    if (!partner || !partner.user)
+    if (!partner || !partner.user) {
       throw new NotFoundException('Partner User not found');
+    }
 
     const nextActiveState = !partner.user.isActive;
 
@@ -1021,7 +1066,9 @@ export class AdminService {
         },
       );
     } catch (err) {
-      this.logger.error(`Failed to send partner freeze notification: ${err}`);
+      this.logger.error(
+        `Failed to send partner freeze notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
@@ -1029,27 +1076,36 @@ export class AdminService {
 
   async getExplorerData(query: string | undefined, page: number = 1) {
     const limit = 20;
+    const safePage = Math.max(1, Number(page) || 1);
+    const offset = (safePage - 1) * limit;
 
     if (query && query.trim() !== '') {
+      const trimmed = query.trim();
       const events = await this.chainEventRepo
         .createQueryBuilder('log')
-        .where('log.txHash ILIKE :query', { query: `%${query}%` })
-        .orWhere('log.eventName ILIKE :query', { query: `%${query}%` })
+        .where('log.txHash ILIKE :query', { query: `%${trimmed}%` })
+        .orWhere('log.eventName ILIKE :query', { query: `%${trimmed}%` })
+        .orderBy('log.createdAt', 'DESC')
         .getMany();
 
       const audits = await this.auditLogRepo
         .createQueryBuilder('audit')
-        .where('audit.targetId = :query', { query })
+        .where('audit.targetId = :query', { query: trimmed })
+        .orderBy('audit.createdAt', 'DESC')
         .getMany();
 
-      return [...events, ...audits].sort(
-        (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
-      );
+      return [...events, ...audits]
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        )
+        .slice(offset, offset + limit);
     }
 
     return await this.chainEventRepo.find({
       order: { createdAt: 'DESC' },
       take: limit,
+      skip: offset,
     });
   }
 
@@ -1062,7 +1118,7 @@ export class AdminService {
 
     return {
       targetId,
-      isVerified: latestEvent?.eventData?.status === true,
+      isVerified: Boolean(latestEvent?.eventData?.status),
       lastEvent: latestEvent?.eventName,
       lastUpdated: latestEvent?.createdAt,
     };
@@ -1141,7 +1197,7 @@ export class AdminService {
           );
         } catch (err) {
           this.logger.error(
-            `Failed to send asset price update notification: ${err}`,
+            `Failed to send asset price update notification: ${this.formatError(err)}`,
           );
         }
       }

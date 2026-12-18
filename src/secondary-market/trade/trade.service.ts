@@ -29,6 +29,16 @@ import { Mutex } from 'async-mutex';
 import { ConfigService } from '@nestjs/config';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
+interface TraderUserLike {
+  id?: string;
+  walletAddress?: string | null;
+  wallet_address?: string | null;
+}
+
+interface ChainTxReceiptLike {
+  hash?: string;
+}
+
 @Injectable()
 export class TradeService {
   private readonly logger = new Logger(TradeService.name);
@@ -47,8 +57,12 @@ export class TradeService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private async assertTraderWhitelisted(
-    user: any,
+    user: TraderUserLike | null | undefined,
     roleLabel: 'buyer' | 'seller',
   ): Promise<void> {
     if (!user?.id) {
@@ -189,8 +203,8 @@ export class TradeService {
             relations: ['products'],
           });
 
-          const listingProductId = (listing as any).productId ?? null;
-          const listingTokenAddress = (listing as any).tokenAddress ?? null;
+          const listingProductId = listing.productId ?? null;
+          const listingTokenAddress = listing.tokenAddress ?? null;
           const targetProduct = this.resolveTargetProduct(
             asset,
             listingProductId,
@@ -272,15 +286,17 @@ export class TradeService {
             'trade.intent_created',
             {
               title: 'Listing Pending Sale',
-              message: `A buyer has initiated a trade intent for your listing.`,
+              message: 'A buyer has initiated a trade intent for your listing.',
               tradeId: result.tradeId,
               productId: result.productId,
               timestamp: new Date(),
             },
           );
         }
-      } catch (err) {
-        this.logger.error(`Failed to send trade intent notification: ${err}`);
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send trade intent notification: ${this.formatError(err)}`,
+        );
       }
 
       return result;
@@ -400,7 +416,7 @@ export class TradeService {
     const resolvedProductId =
       trade.productId ??
       trade.product?.id ??
-      (trade.listing as any)?.productId ??
+      trade.listing?.productId ??
       this.resolveTargetProduct(trade.asset)?.id ??
       null;
 
@@ -500,14 +516,16 @@ export class TradeService {
           },
         );
       }
-    } catch (err) {
-      this.logger.error(`Failed to send trade completion notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send trade completion notification: ${this.formatError(err)}`,
+      );
     }
 
     return result;
   }
 
-  async getLiveStatus(tradeId: string, userId: string) {
+  async getLiveStatus(tradeId: string, userId: string): Promise<Trade> {
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
       relations: [
@@ -542,7 +560,7 @@ export class TradeService {
       throw new BadRequestException('Transaction in progress...');
     }
     try {
-      return await this.tradeRepo.manager.transaction(
+      return this.tradeRepo.manager.transaction(
         async (manager: EntityManager) => {
           const listing = await manager
             .getRepository(SecondaryMarketListing)
@@ -560,8 +578,8 @@ export class TradeService {
             relations: ['products'],
           });
 
-          const listingProductId = (listing as any).productId ?? null;
-          const listingTokenAddress = (listing as any).tokenAddress ?? null;
+          const listingProductId = listing.productId ?? null;
+          const listingTokenAddress = listing.tokenAddress ?? null;
           const targetProduct = this.resolveTargetProduct(
             asset,
             listingProductId,
@@ -610,10 +628,10 @@ export class TradeService {
                 'Off-chain trade rejected: Price outside permitted oracle band.',
               );
             }
-          } catch (oracleErr: any) {
+          } catch (oracleErr: unknown) {
             if (oracleErr instanceof BadRequestException) throw oracleErr;
             this.logger.error(
-              `Oracle price band check failed: ${oracleErr.message}`,
+              `Oracle price band check failed: ${this.formatError(oracleErr)}`,
             );
             throw new BadRequestException(
               'Failed to verify trade price against on-chain oracle bands.',
@@ -657,7 +675,7 @@ export class TradeService {
               buyer,
               seller: sellerProfile,
               listingId: listing.id,
-              asset: { id: listing.assetId } as any,
+              asset: { id: listing.assetId } as Asset,
               product: resolvedProductId
                 ? ({ id: resolvedProductId } as InvestmentProduct)
                 : null,
@@ -686,48 +704,48 @@ export class TradeService {
             );
 
             return savedTrade;
-          } else {
-            const buyerBalance = await this.walletService.getBalance(
-              buyer.user.id,
-            );
-
-            if (Number(buyerBalance) < totalPrice) {
-              throw new BadRequestException('Insufficient balance.');
-            }
-
-            const trade = manager.create(Trade, {
-              buyer,
-              seller: sellerProfile,
-              listingId: listing.id,
-              asset: { id: listing.assetId } as any,
-              product: resolvedProductId
-                ? ({ id: resolvedProductId } as InvestmentProduct)
-                : null,
-              productId: resolvedProductId,
-              units: Number(listing.unitsForSale),
-              pricePerUnit: listing.pricePerUnit,
-              totalPrice,
-              status: TradeStatus.LOCKED,
-              settlementMode: SettlementMode.OFF_CHAIN,
-              executedAt: new Date(),
-            });
-
-            const savedTrade = await manager.save(trade);
-            await this.escrowService.createEscrow(
-              {
-                tradeId: savedTrade.id,
-                buyerId: buyer.user.id,
-                sellerId: listing.sellerId,
-                amount: totalPrice,
-                lockDays: 3,
-              },
-              manager,
-            );
-
-            listing.status = ListingStatus.PENDING;
-            await manager.save(SecondaryMarketListing, listing);
-            return savedTrade;
           }
+
+          const buyerBalance = await this.walletService.getBalance(
+            buyer.user.id,
+          );
+
+          if (Number(buyerBalance) < totalPrice) {
+            throw new BadRequestException('Insufficient balance.');
+          }
+
+          const trade = manager.create(Trade, {
+            buyer,
+            seller: sellerProfile,
+            listingId: listing.id,
+            asset: { id: listing.assetId } as Asset,
+            product: resolvedProductId
+              ? ({ id: resolvedProductId } as InvestmentProduct)
+              : null,
+            productId: resolvedProductId,
+            units: Number(listing.unitsForSale),
+            pricePerUnit: listing.pricePerUnit,
+            totalPrice,
+            status: TradeStatus.LOCKED,
+            settlementMode: SettlementMode.OFF_CHAIN,
+            executedAt: new Date(),
+          });
+
+          const savedTrade = await manager.save(trade);
+          await this.escrowService.createEscrow(
+            {
+              tradeId: savedTrade.id,
+              buyerId: buyer.user.id,
+              sellerId: listing.sellerId,
+              amount: totalPrice,
+              lockDays: 3,
+            },
+            manager,
+          );
+
+          listing.status = ListingStatus.PENDING;
+          await manager.save(SecondaryMarketListing, listing);
+          return savedTrade;
         },
       );
     } finally {
@@ -781,9 +799,8 @@ export class TradeService {
         const resolvedProductId =
           trade?.productId ??
           trade?.product?.id ??
-          (listing as any).productId ??
-          this.resolveTargetProduct(asset, null, (listing as any).tokenAddress)
-            ?.id ??
+          listing.productId ??
+          this.resolveTargetProduct(asset, null, listing.tokenAddress)?.id ??
           null;
 
         const totalPrice =
@@ -797,7 +814,7 @@ export class TradeService {
             buyer,
             seller: sellerProfile,
             listingId: listing.id,
-            asset: { id: listing.assetId } as any,
+            asset: { id: listing.assetId } as Asset,
             product: resolvedProductId
               ? ({ id: resolvedProductId } as InvestmentProduct)
               : null,
@@ -858,15 +875,18 @@ export class TradeService {
           'trade.completed',
           {
             title: 'Trade Synced & Completed',
-            message: `Your on-chain trade has been successfully synced and completed.`,
+            message:
+              'Your on-chain trade has been successfully synced and completed.',
             tradeId: savedTrade.id,
             productId: savedTrade.productId,
             timestamp: new Date(),
           },
         );
       }
-    } catch (err) {
-      this.logger.error(`Failed to send sync trade notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send sync trade notification: ${this.formatError(err)}`,
+      );
     }
 
     return savedTrade;
@@ -901,24 +921,24 @@ export class TradeService {
       const resolvedProductId =
         trade.productId ??
         trade.product?.id ??
-        (trade.listing as any)?.productId ??
+        trade.listing?.productId ??
         this.resolveTargetProduct(trade.asset)?.id ??
         null;
 
-      const receipt = await this.blockchainService.settleTrade(
+      const receipt = (await this.blockchainService.settleTrade(
         trade.listingId,
         trade.seller.user.walletAddress!,
         trade.buyer.user.walletAddress!,
         trade.units.toString(),
-      );
+      )) as ChainTxReceiptLike;
 
-      return await this.tradeRepo.manager.transaction(async (manager) => {
+      return this.tradeRepo.manager.transaction(async (manager) => {
         const txTrade = await manager.findOne(Trade, {
           where: { id: tradeId },
           lock: { mode: 'pessimistic_write' },
         });
 
-        if (!txTrade) throw new Error('Trade not found.');
+        if (!txTrade) throw new NotFoundException('Trade not found.');
 
         const escrow = await manager.findOne(Escrow, { where: { tradeId } });
         if (escrow) {
@@ -948,9 +968,9 @@ export class TradeService {
 
         txTrade.status = TradeStatus.COMPLETED;
         txTrade.productId = resolvedProductId;
-        txTrade.txHash = receipt.hash;
+        txTrade.txHash = receipt.hash ?? '';
         txTrade.settlementMode = SettlementMode.OFF_CHAIN;
-        await manager.save(Trade, txTrade);
+        const savedTxTrade = await manager.save(Trade, txTrade);
 
         await manager.update(
           SecondaryMarketListing,
@@ -963,52 +983,59 @@ export class TradeService {
             adminId: currentUserId,
             targetId: trade.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${receipt.hash}, productId: ${resolvedProductId || 'legacy'}).`,
+            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${receipt.hash ?? ''}, productId: ${resolvedProductId || 'legacy'}).`,
           },
           manager,
         );
 
-        return txTrade;
+        return {
+          savedTxTrade,
+          buyerUserId: trade.buyer?.user?.id,
+          sellerUserId: trade.seller?.user?.id,
+          assetTitle: trade.asset?.title || 'Asset',
+          productId: resolvedProductId,
+        };
       });
     });
 
     try {
-      if (tradeResult.buyer?.user?.id) {
+      if (tradeResult.buyerUserId) {
         await this.notificationOrchestrator.buildAndSave(
-          tradeResult.buyer.user.id,
+          tradeResult.buyerUserId,
           'trade.completed',
           {
             title: 'Escrow Settlement Completed',
-            message: `Your trade for "${tradeResult.asset?.title || 'Asset'}" has been settled.`,
+            message: `Your trade for "${tradeResult.assetTitle}" has been settled.`,
             tradeId,
             productId: tradeResult.productId,
             timestamp: new Date(),
           },
         );
       }
-      if (tradeResult.seller?.user?.id) {
+      if (tradeResult.sellerUserId) {
         await this.notificationOrchestrator.buildAndSave(
-          tradeResult.seller.user.id,
+          tradeResult.sellerUserId,
           'trade.completed',
           {
             title: 'Escrow Released & Paid',
-            message: `Funds for your sold asset units have been released to your account.`,
+            message:
+              'Funds for your sold asset units have been released to your account.',
             tradeId,
             productId: tradeResult.productId,
             timestamp: new Date(),
           },
         );
       }
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send escrow settlement notification: ${err}`,
+        `Failed to send escrow settlement notification: ${this.formatError(err)}`,
       );
     }
 
-    return tradeResult;
+    return tradeResult.savedTxTrade;
   }
 
-  async getTrades() {
+  async getTrades(): Promise<Trade[]> {
     return this.tradeRepo.find({
       relations: ['seller', 'buyer', 'asset', 'product'],
       order: { executedAt: 'DESC' },
@@ -1057,7 +1084,7 @@ export class TradeService {
   }
 
   async cancelTradeIntent(tradeId: string, userId: string) {
-    return await this.tradeRepo.manager.transaction(
+    return this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
         const trade = await manager.findOne(Trade, {
           where: { id: tradeId },

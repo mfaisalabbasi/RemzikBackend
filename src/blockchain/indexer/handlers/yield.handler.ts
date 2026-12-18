@@ -33,7 +33,7 @@ export class YieldHandler {
   }) {
     const cleanBatchId = this.safeDecodeBatchId(data.batchId);
     this.logger.log(
-      `💰 [Index] YieldRecorded on-chain: Batch=${cleanBatchId}, Property=${data.propertyAddress}, Yield=${data.totalNetYield}, Tx: ${data.txHash}`,
+      `[Index] YieldRecorded on-chain: Batch=${cleanBatchId}, Property=${data.propertyAddress}, Yield=${data.totalNetYield}, Tx: ${data.txHash}`,
     );
 
     await this.dataSource.transaction(async (manager) => {
@@ -46,7 +46,7 @@ export class YieldHandler {
 
       if (distributions.length === 0) {
         this.logger.warn(
-          `⚠️ YieldRecorded event received for batch ${cleanBatchId}, but no matching distribution records found in DB.`,
+          `YieldRecorded event received for batch ${cleanBatchId}, but no matching distribution records found in DB.`,
         );
         return;
       }
@@ -65,13 +65,13 @@ export class YieldHandler {
 
       if (updatedCount === 0) {
         this.logger.log(
-          `ℹ️ Batch ${cleanBatchId} off-chain rows already reconciled. Skipping duplicate execution.`,
+          `Batch ${cleanBatchId} off-chain rows already reconciled. Skipping duplicate execution.`,
         );
         return;
       }
 
       this.logger.log(
-        `✅ Successfully reconciled ${updatedCount} payout records for batch ${cleanBatchId} with on-chain tx: ${data.txHash}`,
+        `Successfully reconciled ${updatedCount} payout records for batch ${cleanBatchId} with on-chain tx: ${data.txHash}`,
       );
     });
   }
@@ -85,7 +85,7 @@ export class YieldHandler {
   }) {
     const cleanBatchId = this.safeDecodeBatchId(data.batchId);
     this.logger.log(
-      `🔗 [Index] YieldBatchMerkleRecorded on-chain: Batch=${cleanBatchId}, Root=${data.merkleRoot}, Tx: ${data.txHash}`,
+      `[Index] YieldBatchMerkleRecorded on-chain: Batch=${cleanBatchId}, Root=${data.merkleRoot}, Tx: ${data.txHash}`,
     );
 
     await this.dataSource.transaction(async (manager) => {
@@ -98,7 +98,7 @@ export class YieldHandler {
 
       if (distributions.length === 0) {
         this.logger.warn(
-          `⚠️ YieldBatchMerkleRecorded event received for batch ${cleanBatchId}, but no matching distribution records found in DB.`,
+          `YieldBatchMerkleRecorded event received for batch ${cleanBatchId}, but no matching distribution records found in DB.`,
         );
         return;
       }
@@ -110,7 +110,7 @@ export class YieldHandler {
       }
 
       this.logger.log(
-        `✅ Merkle batch ${cleanBatchId} indexed and verified on-chain.`,
+        `Merkle batch ${cleanBatchId} indexed and verified on-chain.`,
       );
     });
   }
@@ -123,7 +123,7 @@ export class YieldHandler {
   }) {
     const cleanBatchId = this.safeDecodeBatchId(data.batchId);
     this.logger.log(
-      `💸 [Index] YieldClaimed on-chain: Batch=${cleanBatchId}, Account=${data.account}, Amount=${data.amount}, Tx: ${data.txHash}`,
+      `[Index] YieldClaimed on-chain: Batch=${cleanBatchId}, Account=${data.account}, Amount=${data.amount}, Tx: ${data.txHash}`,
     );
 
     await this.dataSource.transaction(async (manager) => {
@@ -141,14 +141,14 @@ export class YieldHandler {
 
       if (!distribution) {
         this.logger.warn(
-          `⚠️ YieldClaimed event received for batch ${cleanBatchId} and account ${data.account}, but no matching distribution row found.`,
+          `YieldClaimed event received for batch ${cleanBatchId} and account ${data.account}, but no matching distribution row found.`,
         );
         return;
       }
 
       if (distribution.status === PayoutStatus.PAID) {
         this.logger.log(
-          `ℹ️ Claim for account ${data.account} in batch ${cleanBatchId} is already marked as PAID. Skipping duplicate.`,
+          `Claim for account ${data.account} in batch ${cleanBatchId} is already marked as PAID. Skipping duplicate.`,
         );
         return;
       }
@@ -157,7 +157,7 @@ export class YieldHandler {
       await manager.save(distribution);
 
       this.logger.log(
-        `✅ Successfully marked on-chain claim as PAID for user ${data.account} in batch ${cleanBatchId} with tx: ${data.txHash}`,
+        `Successfully marked on-chain claim as PAID for user ${data.account} in batch ${cleanBatchId} with tx: ${data.txHash}`,
       );
     });
   }

@@ -1,5 +1,3 @@
-// src/investment/investment.processor.ts
-
 import { Processor, Process } from '@nestjs/bull';
 import type { Job } from 'bull';
 import { Logger } from '@nestjs/common';
@@ -13,6 +11,10 @@ export class InvestmentProcessor {
 
   constructor(private readonly investmentService: InvestmentService) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   @Process('process-investment')
   async handleInvestment(job: Job<{ investmentId: string }>): Promise<void> {
     const { investmentId } = job.data;
@@ -24,18 +26,12 @@ export class InvestmentProcessor {
     );
 
     try {
-      /**
-       * 1. Load investment
-       */
       const investment = await this.investmentService.getById(investmentId);
 
       if (!investment) {
         throw new Error(`Investment ${investmentId} not found.`);
       }
 
-      /**
-       * 2. Idempotency guards
-       */
       if (investment.status === InvestmentStatus.CONFIRMED) {
         this.logger.warn(
           `[Queue] Investment ${investmentId} already confirmed. Skipping.`,
@@ -50,9 +46,6 @@ export class InvestmentProcessor {
         return;
       }
 
-      /**
-       * 3. On-Chain Ownership Transfer Execution
-       */
       const txHash =
         await this.investmentService.executeBlockchainTransfer(investmentId);
 
@@ -62,43 +55,37 @@ export class InvestmentProcessor {
         );
       }
 
-      /**
-       * 4. Finalize database state & transition to CONFIRMED
-       */
       await this.investmentService.finalizeTokenization(investmentId, txHash);
 
       this.logger.log(
         `[Queue] Successfully finalized hybrid investment ${investmentId}. txHash=${txHash}`,
       );
-    } catch (error: any) {
-      const message = error?.message || 'Unknown investment processing error';
+    } catch (error: unknown) {
+      const message =
+        this.formatError(error) || 'Unknown investment processing error';
+      const stack = error instanceof Error ? error.stack : undefined;
 
       this.logger.error(
         `[Queue] Failed processing ${investmentId} (attempt ${job.attemptsMade + 1}/${maxAttempts}): ${message}`,
-        error?.stack,
+        stack,
       );
 
-      /**
-       * Only mark FAILED and restore shares once retries are exhausted so transient
-       * errors during retry attempts do not prematurely release reserved shares.
-       */
       if (isFinalAttempt) {
         try {
           await this.investmentService.handleInvestmentFailure(
             investmentId,
             message,
           );
-        } catch (failureError: any) {
+        } catch (failureError: unknown) {
+          const failureStack =
+            failureError instanceof Error ? failureError.stack : undefined;
           this.logger.error(
-            `[Queue] Failed to mark investment ${investmentId} as failed: ${failureError?.message}`,
-            failureError?.stack,
+            `[Queue] Failed to mark investment ${investmentId} as failed: ${this.formatError(failureError)}`,
+            failureStack,
           );
         }
       }
 
-      /**
-       * Re-throw so Bull can retry if attempts remain or mark job failed on final attempt.
-       */
       throw error;
     }
   }

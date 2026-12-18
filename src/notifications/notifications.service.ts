@@ -1,9 +1,17 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { FindOptionsWhere, Repository } from 'typeorm';
 import { Notification } from './entities/notification.entity';
 import { Broadcast } from '../broadcast/broadcast.entity';
 import { BroadcastTarget } from '../broadcast/enums/broadcast-target.enum';
+
+export type NotificationFeedItem =
+  | Notification
+  | (Broadcast & {
+      id: string;
+      isBroadcast: true;
+      read: boolean;
+    });
 
 @Injectable()
 export class NotificationsService {
@@ -16,21 +24,22 @@ export class NotificationsService {
 
   async create(data: Partial<Notification>): Promise<Notification> {
     const notification = this.repo.create({ ...data, read: false });
-    return await this.repo.save(notification);
+    return this.repo.save(notification);
   }
 
-  async getByUser(userId: string, role?: string): Promise<any[]> {
-    // 1. Get private automated notifications (Investment confirmed, etc.)
+  async getByUser(
+    userId: string,
+    role?: string,
+  ): Promise<NotificationFeedItem[]> {
     const privates = await this.repo.find({
       where: { userId },
       order: { createdAt: 'DESC' },
     });
 
-    // 2. Build Query for Broadcasts and Targeted Admin Messages
     const targetRole = role?.toUpperCase();
-    const broadcastConditions: any[] = [
+    const broadcastConditions: FindOptionsWhere<Broadcast>[] = [
       { target: BroadcastTarget.ALL },
-      { target: BroadcastTarget.TARGETED, adminId: userId }, // Private admin-to-user messages
+      { target: BroadcastTarget.TARGETED, adminId: userId },
     ];
 
     if (targetRole?.includes('INVESTOR')) {
@@ -46,29 +55,28 @@ export class NotificationsService {
       take: 30,
     });
 
-    // 3. Map Broadcasts to match frontend NotificationItem shape
-    const mappedBroadcasts = broadcasts.map((b) => ({
+    const mappedBroadcasts: NotificationFeedItem[] = broadcasts.map((b) => ({
       ...b,
       id: `bcast-${b.id}`,
       isBroadcast: true,
-      read: false, // UI handles this via LocalStorage
+      read: false,
     }));
 
-    // 4. Merge both sources and sort by newest first
     return [...privates, ...mappedBroadcasts].sort(
       (a, b) =>
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
   }
 
-  async markAsRead(id: string, userId: string) {
+  async markAsRead(id: string, userId: string): Promise<{ success: boolean }> {
     if (id.startsWith('bcast-')) {
       return { success: true };
     }
 
     const result = await this.repo.update({ id, userId }, { read: true });
-    if (result.affected === 0)
+    if (result.affected === 0) {
       throw new NotFoundException(`Notification ${id} not found`);
+    }
     return { success: true };
   }
 }

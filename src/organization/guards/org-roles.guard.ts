@@ -5,9 +5,22 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import type { Request as ExpressRequest } from 'express';
 import { ORG_ROLES_KEY } from '../decorators/org-roles.decorator';
 import { OrganizationRole } from '../enums/organization.enums';
 import { OrganizationService } from '../organization.service';
+import type { Organization } from '../entities/organization.entity';
+import type { OrganizationMember } from '../entities/organization-member.entity';
+
+interface OrgRequest extends ExpressRequest {
+  user?: {
+    userId?: string;
+    id?: string;
+    sub?: string;
+  };
+  organization?: Organization;
+  organizationMembership?: OrganizationMember;
+}
 
 @Injectable()
 export class OrgRolesGuard implements CanActivate {
@@ -26,18 +39,16 @@ export class OrgRolesGuard implements CanActivate {
       return true;
     }
 
-    const req = context.switchToHttp().getRequest();
-    const userId: string | undefined =
-      req.user?.userId || req.user?.id || req.user?.sub;
+    const req = context.switchToHttp().getRequest<OrgRequest>();
+    const userId = req.user?.userId || req.user?.id || req.user?.sub;
 
     if (!userId) {
       throw new ForbiddenException('Authenticated user context is missing.');
     }
 
-    const headerOrgId: string | undefined =
-      typeof req.headers?.['x-organization-id'] === 'string'
-        ? req.headers['x-organization-id'].trim()
-        : undefined;
+    const rawHeader = req.headers?.['x-organization-id'];
+    const headerOrgId =
+      typeof rawHeader === 'string' ? rawHeader.trim() : undefined;
 
     const active = await this.orgService.getActiveMembershipForUser(
       userId,

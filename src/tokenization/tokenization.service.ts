@@ -30,11 +30,26 @@ export interface TokenizationContext {
   idempotencyKey?: string;
 }
 
+export interface TokenizationResult {
+  success: boolean;
+  idempotentReplay?: boolean;
+  productId: string;
+  assetId: string;
+  tokenAddress: string | null;
+  treasuryAddress: string | null;
+  governanceAddress: string | null;
+  offeringStatus: OfferingStatus;
+  message: string;
+}
+
 @Injectable()
 export class TokenizationService {
   private readonly logger = new Logger(TokenizationService.name);
   private readonly tokenizationMutex = new Mutex();
-  private readonly completedIdempotencyResults = new Map<string, any>();
+  private readonly completedIdempotencyResults = new Map<
+    string,
+    TokenizationResult
+  >();
 
   private delay = (ms: number) =>
     new Promise((resolve) => setTimeout(resolve, ms));
@@ -54,11 +69,15 @@ export class TokenizationService {
     private readonly auditService: OrganizationAuditService,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async tokenizeProduct(
     productId: string,
     dto: CreateTokenizationDto,
     context?: TokenizationContext,
-  ) {
+  ): Promise<TokenizationResult> {
     const idempotencyScopedKey = context?.idempotencyKey
       ? `${productId}:${context.idempotencyKey}`
       : null;
@@ -67,15 +86,15 @@ export class TokenizationService {
       idempotencyScopedKey &&
       this.completedIdempotencyResults.has(idempotencyScopedKey)
     ) {
-      return this.completedIdempotencyResults.get(idempotencyScopedKey);
+      return this.completedIdempotencyResults.get(idempotencyScopedKey)!;
     }
 
-    return await this.tokenizationMutex.runExclusive(async () => {
+    return this.tokenizationMutex.runExclusive(async () => {
       if (
         idempotencyScopedKey &&
         this.completedIdempotencyResults.has(idempotencyScopedKey)
       ) {
-        return this.completedIdempotencyResults.get(idempotencyScopedKey);
+        return this.completedIdempotencyResults.get(idempotencyScopedKey)!;
       }
 
       const product = await this.productRepo.findOne({
@@ -95,14 +114,14 @@ export class TokenizationService {
       }
 
       if (product.tokenAddress) {
-        const existingResult = {
+        const existingResult: TokenizationResult = {
           success: true,
           idempotentReplay: true,
           productId: product.id,
           assetId: asset.id,
           tokenAddress: product.tokenAddress,
-          treasuryAddress: product.treasuryAddress,
-          governanceAddress: product.governanceAddress,
+          treasuryAddress: product.treasuryAddress ?? null,
+          governanceAddress: product.governanceAddress ?? null,
           offeringStatus: product.offeringStatus,
           message: 'Investment product is already tokenized.',
         };
@@ -194,9 +213,9 @@ export class TokenizationService {
 
       try {
         await this.blockchainService.ensureWalletWhitelisted(treasuryAddress);
-      } catch (err: any) {
+      } catch (err: unknown) {
         throw new InternalServerErrorException(
-          `Vault compliance whitelisting failed: ${err.message}`,
+          `Vault compliance whitelisting failed: ${this.formatError(err)}`,
         );
       }
 
@@ -230,7 +249,7 @@ export class TokenizationService {
           product.treasuryAddress = treasuryAddress;
           product.offeringStatus = OfferingStatus.ACTIVE;
 
-          return await manager.save(product);
+          return manager.save(product);
         },
       );
 
@@ -265,8 +284,8 @@ export class TokenizationService {
       try {
         await this.delay(1000);
         await this.oracleService.syncAssetPriceToOracle(asset.id);
-      } catch (error: any) {
-        this.logger.error(`Oracle sync failed: ${error.message}`);
+      } catch (error: unknown) {
+        this.logger.error(`Oracle sync failed: ${this.formatError(error)}`);
       }
 
       try {
@@ -285,19 +304,19 @@ export class TokenizationService {
             },
           );
         }
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send product tokenization notification: ${err}`,
+          `Failed to send product tokenization notification: ${this.formatError(err)}`,
         );
       }
 
-      const result = {
+      const result: TokenizationResult = {
         success: true,
         productId: savedProduct.id,
         assetId: asset.id,
-        tokenAddress: savedProduct.tokenAddress,
-        treasuryAddress: savedProduct.treasuryAddress,
-        governanceAddress: savedProduct.governanceAddress,
+        tokenAddress: savedProduct.tokenAddress ?? null,
+        treasuryAddress: savedProduct.treasuryAddress ?? null,
+        governanceAddress: savedProduct.governanceAddress ?? null,
         offeringStatus: savedProduct.offeringStatus,
         message:
           'Tokenization complete. Pod deployed, vault atomically funded, and Oracle synced.',
@@ -315,7 +334,7 @@ export class TokenizationService {
     assetId: string,
     dto: CreateTokenizationDto,
     context?: TokenizationContext,
-  ) {
+  ): Promise<TokenizationResult> {
     const linkedProducts = await this.productRepo.find({
       where: { asset: { id: assetId } },
       order: { createdAt: 'ASC' },

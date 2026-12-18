@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager } from 'typeorm'; // ✅ Added EntityManager
+import { Repository, EntityManager, FindOptionsWhere } from 'typeorm';
 import { AuditLog } from './audit.entity';
 import { AdminAction } from './enums/audit-action.enum';
 
@@ -11,13 +11,6 @@ export class AuditService {
     private readonly auditRepo: Repository<AuditLog>,
   ) {}
 
-  /**
-   * ✅ FIXED: Now handles transactions (The 2nd Argument Fix)
-   * GLOBAL LOG METHOD
-   * @param data.adminId - The ID of the person performing the action
-   * @param data.targetId - The ID of the object being affected
-   * @param manager - Optional transaction manager
-   */
   async log(
     data: {
       adminId: string;
@@ -26,39 +19,39 @@ export class AuditService {
       reason?: string;
       txHash?: string;
     },
-    manager?: EntityManager, // ✅ Added optional manager
-  ) {
-    // Switch to transaction repo if manager is present, otherwise use standard repo
+    manager?: EntityManager,
+  ): Promise<AuditLog> {
     const repo = manager ? manager.getRepository(AuditLog) : this.auditRepo;
-
-    const log = repo.create(data);
-    return await repo.save(log);
+    const entry = repo.create(data);
+    return repo.save(entry);
   }
 
-  async findRecent() {
+  async findRecent(): Promise<AuditLog[]> {
     return this.auditRepo.find({
       order: { createdAt: 'DESC' },
-      take: 5, // ✅ Limit to 5 at the database level
+      take: 5,
     });
   }
 
-  async findAll(action?: AdminAction) {
+  async findAll(action?: AdminAction): Promise<AuditLog[]> {
     return this.auditRepo.find({
-      where: action ? { action } : {},
+      ...(action ? { where: { action } } : {}),
       order: { createdAt: 'DESC' },
     });
   }
 
-  async findLatest(): Promise<AuditLog | null> {
-    return this.auditRepo.findOne({
-      where: {}, // We want any record
-      order: {
-        createdAt: 'DESC', // Sort by newest first
-      },
+  async findLatest(
+    where?: FindOptionsWhere<AuditLog>,
+  ): Promise<AuditLog | null> {
+    const [latest] = await this.auditRepo.find({
+      ...(where ? { where } : {}),
+      order: { createdAt: 'DESC' },
+      take: 1,
     });
+    return latest ?? null;
   }
 
-  async findByTarget(targetId: string) {
+  async findByTarget(targetId: string): Promise<AuditLog[]> {
     return this.auditRepo.find({
       where: { targetId },
       order: { createdAt: 'DESC' },

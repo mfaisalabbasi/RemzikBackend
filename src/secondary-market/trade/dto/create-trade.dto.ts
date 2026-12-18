@@ -18,5 +18,6 @@ export class CreateTradeDto {
 }
 
 export class ExecuteTradeDto {
+  @IsString()
   tradeId: string;
 }

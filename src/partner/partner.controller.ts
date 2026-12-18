@@ -12,6 +12,7 @@ import {
   UploadedFile,
   UploadedFiles,
 } from '@nestjs/common';
+import type { Request as ExpressRequest } from 'express';
 import { PartnerService } from './partner.service';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
@@ -25,6 +26,12 @@ import {
   FileFieldsInterceptor,
 } from '@nestjs/platform-express';
 
+interface AuthenticatedRequest extends ExpressRequest {
+  user: {
+    userId: string;
+  };
+}
+
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('partners')
 export class PartnerController {
@@ -33,7 +40,7 @@ export class PartnerController {
   @Post('me')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   createMyProfile(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Body() dto: CreatePartnerProfileDto,
     @Headers('x-organization-id') orgId?: string,
   ) {
@@ -47,14 +54,17 @@ export class PartnerController {
 
   @Get('me')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
-  getMyProfile(@Req() req, @Headers('x-organization-id') orgId?: string) {
+  getMyProfile(
+    @Req() req: AuthenticatedRequest,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
     return this.partnerService.getMyProfile(req.user.userId, orgId);
   }
 
   @Patch('me')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   updateMyProfile(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Body() dto: UpdatePartnerCompanyDto,
     @Headers('x-organization-id') orgId?: string,
   ) {
@@ -67,18 +77,20 @@ export class PartnerController {
     return this.partnerService.updateStatus(id, dto.status);
   }
 
-  // ✅ PROFILE (Supports both legacy Partner owners and invited Organization members)
   @Get('profile')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
-  getProfile(@Req() req, @Headers('x-organization-id') orgId?: string) {
+  getProfile(
+    @Req() req: AuthenticatedRequest,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
     return this.partnerService.getProfile(req.user.userId, orgId);
   }
 
   @Patch('profile')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   updateProfile(
-    @Req() req,
-    @Body() body: Record<string, unknown>,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: { name?: string; address?: string; avatar?: string },
     @Headers('x-organization-id') orgId?: string,
   ) {
     return this.partnerService.updateProfile(req.user.userId, body, orgId);
@@ -86,16 +98,18 @@ export class PartnerController {
 
   @Get('profile/stats')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
-  getStats(@Req() req, @Headers('x-organization-id') orgId?: string) {
+  getStats(
+    @Req() req: AuthenticatedRequest,
+    @Headers('x-organization-id') orgId?: string,
+  ) {
     return this.partnerService.getProfileStats(req.user.userId, orgId);
   }
 
-  // ✅ AVATAR UPLOAD
   @Post('profile/avatar')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   @UseInterceptors(FileInterceptor('file'))
   uploadAvatar(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @UploadedFile() file: Express.Multer.File,
     @Headers('x-organization-id') orgId?: string,
   ) {
@@ -111,7 +125,7 @@ export class PartnerController {
     ]),
   )
   async verifyBusiness(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @UploadedFiles()
     files: {
       crDocument?: Express.Multer.File[];
@@ -129,7 +143,7 @@ export class PartnerController {
   @Get('business-profile')
   @Roles(UserRole.PARTNER, UserRole.INVESTOR)
   async getBusinessProfile(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Headers('x-organization-id') orgId?: string,
   ) {
     const profile = await this.partnerService.getMyProfile(

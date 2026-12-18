@@ -10,25 +10,42 @@ import {
   UseInterceptors,
   UploadedFiles,
 } from '@nestjs/common';
+import type { Request as ExpressRequest } from 'express';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
-import { RecoveryService } from './recovery.service';
+import {
+  RecoveryService,
+  type AdminRecoveryRequestItem,
+} from './recovery.service';
 import { CreateRecoveryRequestDto } from './recovery.dto';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
 import { RolesGuard } from 'src/auth/guards/roles.guard';
 import { Roles } from 'src/auth/decorators/roles.decorator';
 import { UserRole } from '../user/enums/user-role.enum';
 
+interface AuthenticatedRequest extends ExpressRequest {
+  user: {
+    userId?: string;
+    id?: string;
+  };
+}
+
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('recovery')
 export class RecoveryController {
   constructor(private readonly recoveryService: RecoveryService) {}
 
+  private resolveUserId(req: AuthenticatedRequest): string {
+    return req.user.userId || req.user.id || '';
+  }
+
   @Post('request')
   @Roles(UserRole.INVESTOR)
-  async createRequest(@Req() req, @Body() dto: CreateRecoveryRequestDto) {
-    const userId = req.user.userId || req.user.id;
-    return this.recoveryService.createRequest(userId, dto);
+  async createRequest(
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: CreateRecoveryRequestDto,
+  ) {
+    return this.recoveryService.createRequest(this.resolveUserId(req), dto);
   }
 
   @Post('verification')
@@ -46,7 +63,7 @@ export class RecoveryController {
     ),
   )
   async submitVerification(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Body()
     body: {
       requestId: string;
@@ -60,11 +77,10 @@ export class RecoveryController {
       selfie?: Express.Multer.File[];
     },
   ) {
-    const userId = req.user.userId || req.user.id;
-    const documentFile = files?.document ? files.document[0] : null;
-    const selfieFile = files?.selfie ? files.selfie[0] : null;
+    const documentFile = files?.document?.[0] ?? null;
+    const selfieFile = files?.selfie?.[0] ?? null;
 
-    return this.recoveryService.submitVerification(userId, {
+    return this.recoveryService.submitVerification(this.resolveUserId(req), {
       requestId: body.requestId,
       documentType: body.documentType,
       documentFile,
@@ -76,23 +92,23 @@ export class RecoveryController {
 
   @Get('status')
   @Roles(UserRole.INVESTOR)
-  async getStatus(@Req() req) {
-    const userId = req.user.userId || req.user.id;
-    const requests = await this.recoveryService.getRequestsByUser(userId);
+  async getStatus(@Req() req: AuthenticatedRequest) {
+    const requests = await this.recoveryService.getRequestsByUser(
+      this.resolveUserId(req),
+    );
     const latestRequest = requests && requests.length > 0 ? requests[0] : null;
     return { request: latestRequest };
   }
 
   @Get('my-requests')
   @Roles(UserRole.INVESTOR)
-  async getMyRequests(@Req() req) {
-    const userId = req.user.userId || req.user.id;
-    return this.recoveryService.getRequestsByUser(userId);
+  async getMyRequests(@Req() req: AuthenticatedRequest) {
+    return this.recoveryService.getRequestsByUser(this.resolveUserId(req));
   }
 
   @Get('admin/all')
   @Roles(UserRole.ADMIN)
-  async getAllRecoveriesForAdmin() {
+  async getAllRecoveriesForAdmin(): Promise<AdminRecoveryRequestItem[]> {
     return this.recoveryService.getAllRequestsForAdmin();
   }
 

@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository, IsNull } from 'typeorm';
+import { EntityManager, Repository, IsNull, FindOptionsWhere } from 'typeorm';
 import { Ownership } from './ownership.entity';
 import { InvestorProfile } from '../investor/investor.entity';
 import { Asset } from '../asset/asset.entity';
@@ -21,11 +21,11 @@ export class OwnershipService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  /**
-   * Internal Helper: Switches between global repo and transactional manager.
-   * This is critical for maintaining atomicity during Trades.
-   */
-  private getRepo(manager?: EntityManager) {
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  private getRepo(manager?: EntityManager): Repository<Ownership> {
     return manager ? manager.getRepository(Ownership) : this.ownershipRepo;
   }
 
@@ -33,7 +33,7 @@ export class OwnershipService {
     investorId: string,
     assetId: string,
     productId?: string | null,
-  ) {
+  ): FindOptionsWhere<Ownership> {
     if (productId) {
       return { investorId, assetId, productId };
     }
@@ -43,9 +43,6 @@ export class OwnershipService {
     return { investorId, assetId };
   }
 
-  /**
-   * Get InvestorProfile by User ID
-   */
   async getInvestorByUserId(userId: string): Promise<InvestorProfile> {
     const investor = await this.investorRepo.findOne({
       where: { user: { id: userId } },
@@ -59,9 +56,6 @@ export class OwnershipService {
     return investor;
   }
 
-  /**
-   * Add shares & units (For Initial Primary Market confirmation)
-   */
   async addShares(
     investor: InvestorProfile,
     asset: Asset,
@@ -71,14 +65,15 @@ export class OwnershipService {
   ): Promise<void> {
     const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
+    const numericShares = Number(shares);
 
     const ownership = await repo.findOne({
       where: this.buildOwnershipWhere(investor.id, asset.id, resolvedProductId),
     });
 
     if (ownership) {
-      ownership.shares = Number(ownership.shares) + Number(shares);
-      ownership.units = Number(ownership.units) + Number(shares);
+      ownership.shares = Number(ownership.shares) + numericShares;
+      ownership.units = Number(ownership.units) + numericShares;
       if (resolvedProductId && !ownership.productId) {
         ownership.productId = resolvedProductId;
       }
@@ -93,13 +88,12 @@ export class OwnershipService {
           ? ({ id: resolvedProductId } as InvestmentProduct)
           : null,
         productId: resolvedProductId,
-        shares: Number(shares),
-        units: Number(shares),
+        shares: numericShares,
+        units: numericShares,
       });
       await repo.save(newOwnership);
     }
 
-    // 🛡️ NOTIFICATION: Inform investor of portfolio share allocation
     try {
       const activeManager = manager || this.ownershipRepo.manager;
       const investorProfile = await activeManager.findOne(InvestorProfile, {
@@ -121,16 +115,13 @@ export class OwnershipService {
           },
         );
       }
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send shares allocation notification: ${err}`,
+        `Failed to send shares allocation notification: ${this.formatError(err)}`,
       );
     }
   }
 
-  /**
-   * Remove units (For Secondary Market Sale)
-   */
   async removeUnits(
     investorId: string,
     assetId: string,
@@ -140,13 +131,13 @@ export class OwnershipService {
   ): Promise<void> {
     const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
+    const numericUnits = Number(units);
 
     let ownership = await repo.findOne({
       where: this.buildOwnershipWhere(investorId, assetId, resolvedProductId),
       relations: ['asset'],
     });
 
-    // Fallback to asset-level row if tranche-specific row isn't found
     if (!ownership && resolvedProductId) {
       ownership = await repo.findOne({
         where: { investorId, assetId },
@@ -160,14 +151,13 @@ export class OwnershipService {
       );
     }
 
-    if (Number(ownership.units) < Number(units)) {
+    if (Number(ownership.units) < numericUnits) {
       throw new BadRequestException('Insufficient units to remove');
     }
 
-    ownership.units = Number(ownership.units) - Number(units);
+    ownership.units = Number(ownership.units) - numericUnits;
     await repo.save(ownership);
 
-    // 🛡️ NOTIFICATION: Inform investor of units removal
     try {
       const activeManager = manager || this.ownershipRepo.manager;
       const investorProfile = await activeManager.findOne(InvestorProfile, {
@@ -189,14 +179,13 @@ export class OwnershipService {
           },
         );
       }
-    } catch (err) {
-      this.logger.error(`Failed to send units removal notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send units removal notification: ${this.formatError(err)}`,
+      );
     }
   }
 
-  /**
-   * Add units (For Secondary Market Purchase)
-   */
   async addUnits(
     investor: InvestorProfile | string,
     assetId: string,
@@ -206,6 +195,7 @@ export class OwnershipService {
   ): Promise<void> {
     const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
+    const numericUnits = Number(units);
 
     const investorProfile =
       typeof investor === 'string'
@@ -227,7 +217,7 @@ export class OwnershipService {
     });
 
     if (ownership) {
-      ownership.units = Number(ownership.units) + Number(units);
+      ownership.units = Number(ownership.units) + numericUnits;
       if (resolvedProductId && !ownership.productId) {
         ownership.productId = resolvedProductId;
       }
@@ -242,13 +232,12 @@ export class OwnershipService {
           ? ({ id: resolvedProductId } as InvestmentProduct)
           : null,
         productId: resolvedProductId,
-        shares: Number(units),
-        units: Number(units),
+        shares: numericUnits,
+        units: numericUnits,
       });
       await repo.save(newOwnership);
     }
 
-    // 🛡️ NOTIFICATION: Inform investor of units addition
     try {
       const userId =
         investorProfile.user?.id ||
@@ -267,14 +256,13 @@ export class OwnershipService {
           },
         );
       }
-    } catch (err) {
-      this.logger.error(`Failed to send units addition notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send units addition notification: ${this.formatError(err)}`,
+      );
     }
   }
 
-  /**
-   * Helper for check balance/limits
-   */
   async getUserUnitsForAsset(
     userId: string,
     assetId: string,

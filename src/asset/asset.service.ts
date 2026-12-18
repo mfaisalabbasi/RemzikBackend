@@ -6,7 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, IsNull, Repository } from 'typeorm';
+import { Brackets, FindOptionsWhere, IsNull, Repository } from 'typeorm';
 import { Asset } from './asset.entity';
 import { InvestmentProduct } from './investment-product.entity';
 import { CreateAssetDto } from './dto/create-asset.dto';
@@ -27,6 +27,13 @@ interface PartnerOrOrgScope {
   userId: string;
 }
 
+interface UploadFilesInput {
+  galleryImages?: Express.Multer.File[];
+  legalDocuments?: Express.Multer.File[];
+  financialDocuments?: Express.Multer.File[];
+  otherDocuments?: Express.Multer.File[];
+}
+
 const ASSET_WRITER_ROLES: OrganizationRole[] = [
   OrganizationRole.ORG_ADMIN,
   OrganizationRole.ORIGINATOR,
@@ -34,7 +41,7 @@ const ASSET_WRITER_ROLES: OrganizationRole[] = [
 
 @Injectable()
 export class AssetService {
-  private logger = new Logger(AssetService.name);
+  private readonly logger = new Logger(AssetService.name);
 
   constructor(
     @InjectRepository(Asset)
@@ -51,7 +58,9 @@ export class AssetService {
     private readonly auditService: OrganizationAuditService,
   ) {}
 
-  // --- PRIVATE UTILITIES ---
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private isValidUuid(id: string): boolean {
     const uuidRegex =
@@ -157,13 +166,13 @@ export class AssetService {
       status?: AssetStatus;
     },
   ): Promise<Asset[]> {
-    const baseFilter: Record<string, any> = {};
+    const baseFilter: FindOptionsWhere<Asset> = {};
     if (options?.status) {
       baseFilter.status = options.status;
     }
 
     if (scope.organizationId) {
-      const whereClauses: any[] = [
+      const whereClauses: FindOptionsWhere<Asset>[] = [
         { ...baseFilter, organizationId: scope.organizationId },
       ];
       if (scope.partner?.id) {
@@ -215,12 +224,10 @@ export class AssetService {
     return qb;
   }
 
-  // --- CORE MUTATIONS ---
-
   async createAsset(
     userId: string,
     dto: CreateAssetDto,
-    files: any,
+    files: UploadFilesInput,
     requestedOrgId?: string,
   ): Promise<Asset> {
     const scope = await this.resolveScope(userId, requestedOrgId);
@@ -352,18 +359,14 @@ export class AssetService {
         throw err;
       }
 
-      const errorMessage =
-        err instanceof Error ? err.message : 'Unknown database error';
       this.logger.error(
-        `Asset creation failed: ${errorMessage}. Cleaned up ${uploadedUrls.length} uploaded file(s).`,
+        `Asset creation failed: ${this.formatError(err)}. Cleaned up ${uploadedUrls.length} uploaded file(s).`,
       );
       throw new BadRequestException(
         'Asset creation failed. Please verify all fields and uploaded files.',
       );
     }
   }
-
-  // --- PARTNER DASHBOARD & ANALYTICS ---
 
   async getPartnerInvestors(
     userId: string,
@@ -389,13 +392,10 @@ export class AssetService {
 
     const investments = await qb.getMany();
 
-    return investments.map((inv: any) => {
+    return investments.map((inv) => {
       const amount = Number(inv.amount || 0);
       const totalValue = Number(
-        inv.product?.targetRaise ??
-          inv.product?.totalValue ??
-          inv.asset?.totalValue ??
-          0,
+        inv.product?.targetRaise ?? inv.asset?.totalValue ?? 0,
       );
       const ownershipPercent =
         totalValue > 0 ? ((amount / totalValue) * 100).toFixed(2) : '0';
@@ -409,26 +409,20 @@ export class AssetService {
         lifecycleStatus = 'Active';
       }
 
-      const resolvedProductId = inv.productId ?? inv.product?.id ?? null;
       const trancheName =
-        inv.trancheName ||
-        inv.product?.productName ||
-        inv.product?.name ||
-        inv.product?.offeringStructure ||
-        null;
+        inv.product?.productName || inv.product?.offeringStructure || null;
 
       return {
         id: inv.id,
         name: inv.investor?.user?.name || 'Investor',
         email: inv.investor?.user?.email || '',
         asset: inv.asset?.title || 'Tokenized RWA Asset',
-        productId: resolvedProductId,
+        productId: inv.product?.id ?? null,
         trancheName,
-        currency:
-          inv.currency || inv.product?.currency || inv.asset?.currency || 'SAR',
+        currency: 'SAR',
         invested: amount,
         ownership: `${ownershipPercent}%`,
-        kycStatus: inv.investor?.kycStatus || 'VERIFIED',
+        kycStatus: 'VERIFIED',
         status: lifecycleStatus,
       };
     });
@@ -459,25 +453,21 @@ export class AssetService {
 
     const requests = await qb.getMany();
 
-    return requests.map((req: any) => {
-      const resolvedProductId = req.productId ?? req.product?.id ?? null;
+    return requests.map((reqItem) => {
       const trancheName =
-        req.trancheName ||
-        req.product?.productName ||
-        req.product?.name ||
-        req.product?.offeringStructure ||
+        reqItem.product?.productName ||
+        reqItem.product?.offeringStructure ||
         null;
 
       return {
-        id: req.id,
-        asset: req.asset?.title || 'RWA Asset',
-        productId: resolvedProductId,
+        id: reqItem.id,
+        asset: reqItem.asset?.title || 'RWA Asset',
+        productId: reqItem.product?.id ?? null,
         trancheName,
-        currency:
-          req.currency || req.product?.currency || req.asset?.currency || 'SAR',
-        amount: Number(req.amount || 0),
+        currency: 'SAR',
+        amount: Number(reqItem.amount || 0),
         status: 'Pending',
-        investorName: req.investor?.user?.name || 'Investor',
+        investorName: reqItem.investor?.user?.name || 'Investor',
       };
     });
   }
@@ -501,9 +491,9 @@ export class AssetService {
           .andWhere('inv.status != :pending', {
             pending: InvestmentStatus.PENDING,
           })
-          .getRawOne();
+          .getRawOne<{ raised: string | null; investors: string | null }>();
 
-        const raisedAmount = parseFloat(stats?.raised || '0');
+        const raisedAmount = parseFloat(stats?.raised || '0') || 0;
         const targetAmount = Number(a.totalValue) || 0;
 
         let stage = 'Approved';
@@ -523,11 +513,11 @@ export class AssetService {
           id: a.id,
           name: a.title,
           type: a.type || 'Real Estate',
-          stage: stage,
+          stage,
           target: targetAmount,
           raised: raisedAmount,
           roi: this.getAssetExpectedYield(a),
-          investors: parseInt(stats?.investors || '0', 10),
+          investors: parseInt(stats?.investors || '0', 10) || 0,
         };
       }),
     );
@@ -562,7 +552,17 @@ export class AssetService {
         .where('inv.assetId IN (:...assetIds)', { assetIds })
         .orderBy('inv.createdAt', 'DESC')
         .limit(7)
-        .getRawMany();
+        .getRawMany<{
+          id: string;
+          investorName: string | null;
+          assetName: string | null;
+          productId: string | null;
+          productName: string | null;
+          offeringStructure: string | null;
+          amount: string | number | null;
+          status: string | null;
+          date: Date | string | null;
+        }>();
 
       return activities.map((act) => ({
         id: act.id,
@@ -579,8 +579,8 @@ export class AssetService {
             })
           : 'Recent',
       }));
-    } catch (error: any) {
-      this.logger.error(`Activity Error: ${error.message}`);
+    } catch (error: unknown) {
+      this.logger.error(`Activity Error: ${this.formatError(error)}`);
       return [];
     }
   }
@@ -593,7 +593,7 @@ export class AssetService {
       const assets = await this.findScopedAssets(scope, {
         relations: ['products'],
       });
-      if (assets.length === 0)
+      if (assets.length === 0) {
         return {
           totalAssets: 0,
           activeFunding: 0,
@@ -602,6 +602,7 @@ export class AssetService {
           totalRaised: 0,
           avgROI: 0,
         };
+      }
 
       const assetIds = assets.map((a) => a.id);
       const totalRaisedRes = await this.investmentRepo
@@ -611,7 +612,7 @@ export class AssetService {
         .andWhere('inv.status != :pending', {
           pending: InvestmentStatus.PENDING,
         })
-        .getRawOne();
+        .getRawOne<{ sum: string | null }>();
 
       const assetStats = await Promise.all(
         assets.map(async (a) => {
@@ -622,9 +623,9 @@ export class AssetService {
             .andWhere('inv.status != :pending', {
               pending: InvestmentStatus.PENDING,
             })
-            .getRawOne();
-          const raised = parseFloat(res?.sum || '0');
-          const target = Number(a.totalValue);
+            .getRawOne<{ sum: string | null }>();
+          const raised = parseFloat(res?.sum || '0') || 0;
+          const target = Number(a.totalValue) || 0;
           return {
             isFullyFunded:
               a.status === AssetStatus.FREEZ ||
@@ -642,7 +643,7 @@ export class AssetService {
         pendingCompliance: assets.filter(
           (a) => a.status === AssetStatus.SUBMITTED,
         ).length,
-        totalRaised: parseFloat(totalRaisedRes?.sum || '0'),
+        totalRaised: parseFloat(totalRaisedRes?.sum || '0') || 0,
         avgROI: Number(
           (
             assets.reduce((s, a) => s + this.getAssetExpectedYield(a), 0) /
@@ -650,8 +651,8 @@ export class AssetService {
           ).toFixed(1),
         ),
       };
-    } catch (error: any) {
-      this.logger.error(`KPI Error: ${error.message}`);
+    } catch (error: unknown) {
+      this.logger.error(`KPI Error: ${this.formatError(error)}`);
       return {
         totalAssets: 0,
         activeFunding: 0,
@@ -671,8 +672,9 @@ export class AssetService {
       const assets = await this.findScopedAssets(scope, {
         relations: ['products'],
       });
-      if (assets.length === 0)
+      if (assets.length === 0) {
         return { totalFunding: 0, investors: 0, avgROI: '0.0', listings: 0 };
+      }
 
       const assetIds = assets.map((a) => a.id);
       const stats = await this.investmentRepo
@@ -683,18 +685,18 @@ export class AssetService {
         .andWhere('inv.status != :pending', {
           pending: InvestmentStatus.PENDING,
         })
-        .getRawOne();
+        .getRawOne<{ total: string | null; investors: string | null }>();
 
       return {
-        totalFunding: Math.floor(parseFloat(stats?.total || '0')),
-        investors: parseInt(stats?.investors || '0', 10),
+        totalFunding: Math.floor(parseFloat(stats?.total || '0') || 0),
+        investors: parseInt(stats?.investors || '0', 10) || 0,
         avgROI: (
           assets.reduce((sum, a) => sum + this.getAssetExpectedYield(a), 0) /
           assets.length
         ).toFixed(1),
         listings: assets.length,
       };
-    } catch (error: any) {
+    } catch {
       return { totalFunding: 0, investors: 0, avgROI: '0.0', listings: 0 };
     }
   }
@@ -709,35 +711,49 @@ export class AssetService {
       status: AssetStatus.APPROVED,
     });
 
-    const rows: any[] = [];
+    const rows: Array<{
+      id: string;
+      assetId: string;
+      productId: string | null;
+      name: string;
+      trancheName: string | null;
+      target: number;
+      raised: number;
+      pendingAmount: number;
+      stage: string;
+    }> = [];
 
     for (const a of assets) {
       const products = Array.isArray(a.products) ? a.products : [];
 
       if (products.length > 0) {
         for (const p of products) {
-          const confirmedStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status = :confirmed', {
-              confirmed: InvestmentStatus.CONFIRMED,
-            })
-            .getRawOne();
-
-          const pendingStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status IN (:...pendingStatuses)', {
-              pendingStatuses: [
-                InvestmentStatus.PENDING,
-                InvestmentStatus.PROCESSING,
-              ],
-            })
-            .getRawOne();
+          const [confirmedStats, pendingStats] = await Promise.all([
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status = :confirmed', {
+                confirmed: InvestmentStatus.CONFIRMED,
+              })
+              .getRawOne<{ raised: string | null }>(),
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select(
+                'COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)',
+                'pending',
+              )
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status IN (:...pendingStatuses)', {
+                pendingStatuses: [
+                  InvestmentStatus.PENDING,
+                  InvestmentStatus.PROCESSING,
+                ],
+              })
+              .getRawOne<{ pending: string | null }>(),
+          ]);
 
           rows.push({
             id: `${a.id}:${p.id}`,
@@ -752,26 +768,27 @@ export class AssetService {
           });
         }
       } else {
-        const confirmedStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status = :confirmed', {
-            confirmed: InvestmentStatus.CONFIRMED,
-          })
-          .getRawOne();
-
-        const pendingStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status IN (:...pendingStatuses)', {
-            pendingStatuses: [
-              InvestmentStatus.PENDING,
-              InvestmentStatus.PROCESSING,
-            ],
-          })
-          .getRawOne();
+        const [confirmedStats, pendingStats] = await Promise.all([
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status = :confirmed', {
+              confirmed: InvestmentStatus.CONFIRMED,
+            })
+            .getRawOne<{ raised: string | null }>(),
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status IN (:...pendingStatuses)', {
+              pendingStatuses: [
+                InvestmentStatus.PENDING,
+                InvestmentStatus.PROCESSING,
+              ],
+            })
+            .getRawOne<{ pending: string | null }>(),
+        ]);
 
         rows.push({
           id: a.id,
@@ -799,36 +816,51 @@ export class AssetService {
       order: { createdAt: 'DESC' },
     });
 
-    const rows: any[] = [];
+    const rows: Array<{
+      id: string;
+      assetId: string;
+      productId: string | null;
+      name: string;
+      trancheName: string | null;
+      target: number;
+      raised: number;
+      pendingAmount: number;
+      investors: number;
+      status: AssetStatus;
+    }> = [];
 
     for (const a of assets) {
       const products = Array.isArray(a.products) ? a.products : [];
 
       if (products.length > 0) {
         for (const p of products) {
-          const confirmedStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-            .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status = :confirmed', {
-              confirmed: InvestmentStatus.CONFIRMED,
-            })
-            .getRawOne();
-
-          const pendingStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status IN (:...pendingStatuses)', {
-              pendingStatuses: [
-                InvestmentStatus.PENDING,
-                InvestmentStatus.PROCESSING,
-              ],
-            })
-            .getRawOne();
+          const [confirmedStats, pendingStats] = await Promise.all([
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+              .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status = :confirmed', {
+                confirmed: InvestmentStatus.CONFIRMED,
+              })
+              .getRawOne<{ raised: string | null; investors: string | null }>(),
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select(
+                'COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)',
+                'pending',
+              )
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status IN (:...pendingStatuses)', {
+                pendingStatuses: [
+                  InvestmentStatus.PENDING,
+                  InvestmentStatus.PROCESSING,
+                ],
+              })
+              .getRawOne<{ pending: string | null }>(),
+          ]);
 
           rows.push({
             id: `${a.id}:${p.id}`,
@@ -844,27 +876,28 @@ export class AssetService {
           });
         }
       } else {
-        const confirmedStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-          .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status = :confirmed', {
-            confirmed: InvestmentStatus.CONFIRMED,
-          })
-          .getRawOne();
-
-        const pendingStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status IN (:...pendingStatuses)', {
-            pendingStatuses: [
-              InvestmentStatus.PENDING,
-              InvestmentStatus.PROCESSING,
-            ],
-          })
-          .getRawOne();
+        const [confirmedStats, pendingStats] = await Promise.all([
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+            .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status = :confirmed', {
+              confirmed: InvestmentStatus.CONFIRMED,
+            })
+            .getRawOne<{ raised: string | null; investors: string | null }>(),
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status IN (:...pendingStatuses)', {
+              pendingStatuses: [
+                InvestmentStatus.PENDING,
+                InvestmentStatus.PROCESSING,
+              ],
+            })
+            .getRawOne<{ pending: string | null }>(),
+        ]);
 
         rows.push({
           id: a.id,
@@ -898,7 +931,7 @@ export class AssetService {
     });
 
     const resolveStage = (
-      asset: any,
+      asset: Asset,
       confirmedAmount: number,
       targetAmount: number,
     ) => {
@@ -915,7 +948,20 @@ export class AssetService {
       return 'Approved';
     };
 
-    const rows: any[] = [];
+    const rows: Array<{
+      id: string;
+      assetId: string;
+      asset: string;
+      productId: string | null;
+      trancheName: string | null;
+      currency: string;
+      target: number;
+      raised: number;
+      pendingAmount: number;
+      roi: number;
+      investors: number;
+      stage: string;
+    }> = [];
 
     for (const a of assets) {
       const products = Array.isArray(a.products) ? a.products : [];
@@ -926,29 +972,33 @@ export class AssetService {
             continue;
           }
 
-          const confirmedStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-            .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status = :confirmed', {
-              confirmed: InvestmentStatus.CONFIRMED,
-            })
-            .getRawOne();
-
-          const pendingStats = await this.investmentRepo
-            .createQueryBuilder('inv')
-            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-            .where('inv.assetId = :assetId', { assetId: a.id })
-            .andWhere('inv.productId = :productId', { productId: p.id })
-            .andWhere('inv.status IN (:...pendingStatuses)', {
-              pendingStatuses: [
-                InvestmentStatus.PENDING,
-                InvestmentStatus.PROCESSING,
-              ],
-            })
-            .getRawOne();
+          const [confirmedStats, pendingStats] = await Promise.all([
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+              .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status = :confirmed', {
+                confirmed: InvestmentStatus.CONFIRMED,
+              })
+              .getRawOne<{ raised: string | null; investors: string | null }>(),
+            this.investmentRepo
+              .createQueryBuilder('inv')
+              .select(
+                'COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)',
+                'pending',
+              )
+              .where('inv.assetId = :assetId', { assetId: a.id })
+              .andWhere('inv.productId = :productId', { productId: p.id })
+              .andWhere('inv.status IN (:...pendingStatuses)', {
+                pendingStatuses: [
+                  InvestmentStatus.PENDING,
+                  InvestmentStatus.PROCESSING,
+                ],
+              })
+              .getRawOne<{ pending: string | null }>(),
+          ]);
 
           const raisedAmount = parseFloat(confirmedStats?.raised || '0') || 0;
           const pendingAmount = parseFloat(pendingStats?.pending || '0') || 0;
@@ -976,27 +1026,28 @@ export class AssetService {
           });
         }
       } else if (!productId) {
-        const confirmedStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
-          .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status = :confirmed', {
-            confirmed: InvestmentStatus.CONFIRMED,
-          })
-          .getRawOne();
-
-        const pendingStats = await this.investmentRepo
-          .createQueryBuilder('inv')
-          .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
-          .where('inv.assetId = :assetId', { assetId: a.id })
-          .andWhere('inv.status IN (:...pendingStatuses)', {
-            pendingStatuses: [
-              InvestmentStatus.PENDING,
-              InvestmentStatus.PROCESSING,
-            ],
-          })
-          .getRawOne();
+        const [confirmedStats, pendingStats] = await Promise.all([
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'raised')
+            .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status = :confirmed', {
+              confirmed: InvestmentStatus.CONFIRMED,
+            })
+            .getRawOne<{ raised: string | null; investors: string | null }>(),
+          this.investmentRepo
+            .createQueryBuilder('inv')
+            .select('COALESCE(SUM(CAST(inv.amount AS NUMERIC)), 0)', 'pending')
+            .where('inv.assetId = :assetId', { assetId: a.id })
+            .andWhere('inv.status IN (:...pendingStatuses)', {
+              pendingStatuses: [
+                InvestmentStatus.PENDING,
+                InvestmentStatus.PROCESSING,
+              ],
+            })
+            .getRawOne<{ pending: string | null }>(),
+        ]);
 
         const raisedAmount = parseFloat(confirmedStats?.raised || '0') || 0;
         const pendingAmount = parseFloat(pendingStats?.pending || '0') || 0;
@@ -1039,7 +1090,17 @@ export class AssetService {
       year: 'numeric',
     });
 
-    const results: any[] = [];
+    const results: Array<{
+      id: string;
+      productId: string | null;
+      productName: string | null;
+      trancheName: string | null;
+      asset: string;
+      stage: string;
+      totalRaised: number;
+      investors: number;
+      nextPayout: string;
+    }> = [];
 
     for (const a of assets) {
       const assetStats = await this.investmentRepo
@@ -1050,11 +1111,12 @@ export class AssetService {
         .andWhere('inv.status = :confirmed', {
           confirmed: InvestmentStatus.CONFIRMED,
         })
-        .getRawOne();
+        .getRawOne<{ raised: string | null; investors: string | null }>();
 
-      const assetRaisedAmount = parseFloat(assetStats?.raised || '0');
+      const assetRaisedAmount = parseFloat(assetStats?.raised || '0') || 0;
       const assetTargetAmount = Number(a.totalValue) || 0;
-      const assetInvestorsCount = parseInt(assetStats?.investors || '0', 10);
+      const assetInvestorsCount =
+        parseInt(assetStats?.investors || '0', 10) || 0;
 
       const getStage = (target: number, raised: number) => {
         if (a.status === AssetStatus.SUBMITTED) return 'Compliance';
@@ -1073,7 +1135,9 @@ export class AssetService {
 
       if (products.length > 0) {
         for (const product of products) {
-          let trancheStats: any = null;
+          let trancheStats:
+            | { raised: string | null; investors: string | null }
+            | undefined;
           if (product.tokenAddress) {
             trancheStats = await this.investmentRepo
               .createQueryBuilder('inv')
@@ -1089,20 +1153,20 @@ export class AssetService {
               .andWhere('inv.status = :confirmed', {
                 confirmed: InvestmentStatus.CONFIRMED,
               })
-              .getRawOne();
+              .getRawOne<{ raised: string | null; investors: string | null }>();
           }
 
           const trancheRaised =
             Number(product.funded || 0) > 0
               ? Number(product.funded)
-              : parseFloat(trancheStats?.raised || '0');
+              : parseFloat(trancheStats?.raised || '0') || 0;
           const trancheInvestors =
             Number(product.investors || 0) > 0
               ? Number(product.investors)
-              : parseInt(trancheStats?.investors || '0', 10);
+              : parseInt(trancheStats?.investors || '0', 10) || 0;
           const trancheTarget =
-            Number((product as any).targetRaise || 0) > 0
-              ? Number((product as any).targetRaise)
+            Number(product.targetRaise || 0) > 0
+              ? Number(product.targetRaise)
               : assetTargetAmount;
           const stage = getStage(trancheTarget, trancheRaised);
 
@@ -1137,14 +1201,12 @@ export class AssetService {
     return results;
   }
 
-  // --- DOCUMENTS & ADMINISTRATIVE ---
-
   async getAssetById(
     assetId: string,
     requesterId?: string,
     isAdmin = false,
     requestedOrgId?: string,
-  ): Promise<any> {
+  ) {
     if (!this.isValidUuid(assetId)) throw new NotFoundException('Invalid ID');
 
     const asset = await this.assetRepo.findOne({
@@ -1159,7 +1221,7 @@ export class AssetService {
       .addSelect('COUNT(DISTINCT inv.investorId)', 'investors')
       .where('inv.assetId = :id', { id: assetId })
       .andWhere('inv.status != :pending', { pending: InvestmentStatus.PENDING })
-      .getRawOne();
+      .getRawOne<{ raised: string | null; investors: string | null }>();
 
     let isOrgMember = false;
     if (requesterId && asset.organizationId) {
@@ -1184,14 +1246,14 @@ export class AssetService {
         })
       : false;
 
-    const hasAccess = isAdmin || isPartnerOwner || !!isInvestor;
+    const hasAccess = isAdmin || isPartnerOwner || Boolean(isInvestor);
 
     const response = {
       ...asset,
       funding: {
         target: Number(asset.totalValue),
-        raised: parseFloat(stats?.raised || '0'),
-        investors: parseInt(stats?.investors || '0', 10),
+        raised: parseFloat(stats?.raised || '0') || 0,
+        investors: parseInt(stats?.investors || '0', 10) || 0,
       },
       documents: [
         ...(asset.legalDocuments || []).map((url, i) => ({
@@ -1217,10 +1279,12 @@ export class AssetService {
 
     if (!hasAccess) {
       const {
-        legalDocuments: _l,
-        financialDocuments: _f,
+        legalDocuments: _legalDocs,
+        financialDocuments: _financialDocs,
         ...safeResponse
       } = response;
+      void _legalDocs;
+      void _financialDocs;
       return safeResponse;
     }
 
@@ -1235,7 +1299,16 @@ export class AssetService {
       order: { createdAt: 'DESC' },
     });
 
-    const allDocs: any[] = [];
+    const allDocs: Array<{
+      id: string;
+      title: string;
+      type: string;
+      status: string;
+      uploaded: string;
+      description: string;
+      url: string;
+    }> = [];
+
     assets.forEach((asset) => {
       asset.legalDocuments?.forEach((url, i) =>
         allDocs.push({
@@ -1249,7 +1322,7 @@ export class AssetService {
             year: 'numeric',
           }),
           description: `Official legal documentation for ${asset.title}.`,
-          url: url,
+          url,
         }),
       );
       asset.financialDocuments?.forEach((url, i) =>
@@ -1264,7 +1337,7 @@ export class AssetService {
             year: 'numeric',
           }),
           description: `Financial audit and projection reports for ${asset.title}.`,
-          url: url,
+          url,
         }),
       );
       asset.otherDocuments?.forEach((url, i) =>
@@ -1279,17 +1352,13 @@ export class AssetService {
             year: 'numeric',
           }),
           description: `Additional certification docs for ${asset.title}.`,
-          url: url,
+          url,
         }),
       );
     });
     return allDocs;
   }
 
-  /**
-   * Approves physical property due diligence so tranches (InvestmentProduct)
-   * can be structured, reviewed (Legal + Islamic Finance), and tokenized.
-   */
   async approve(
     assetId: string,
     actorUserId?: string,
@@ -1426,9 +1495,9 @@ export class AssetService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to dispatch asset rejection notification: ${err}`,
+          `Failed to dispatch asset rejection notification: ${this.formatError(err)}`,
         );
       }
     }

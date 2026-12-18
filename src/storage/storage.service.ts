@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import {
   S3Client,
   PutObjectCommand,
@@ -8,22 +8,33 @@ import { v4 as uuid } from 'uuid';
 
 @Injectable()
 export class StorageService {
-  private s3: S3Client;
-  private bucket: string;
+  private readonly logger = new Logger(StorageService.name);
+  private readonly s3: S3Client;
+  private readonly bucket: string;
+  private readonly region: string;
 
   constructor() {
-    this.bucket = process.env.AWS_S3_BUCKET!;
+    this.bucket = process.env.AWS_S3_BUCKET ?? '';
+    this.region = process.env.AWS_REGION ?? '';
 
     this.s3 = new S3Client({
-      region: process.env.AWS_REGION,
+      region: this.region,
       credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? '',
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? '',
       },
     });
   }
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async uploadFile(file: Express.Multer.File, folder: string): Promise<string> {
+    if (!file?.buffer) {
+      throw new BadRequestException('Uploaded file buffer is missing.');
+    }
+
     const fileKey = `${folder}/${uuid()}-${file.originalname}`;
 
     await this.s3.send(
@@ -35,7 +46,7 @@ export class StorageService {
       }),
     );
 
-    return `https://${this.bucket}.s3.${process.env.AWS_REGION}.amazonaws.com/${fileKey}`;
+    return `https://${this.bucket}.s3.${this.region}.amazonaws.com/${fileKey}`;
   }
 
   /**
@@ -46,8 +57,6 @@ export class StorageService {
     if (!fileUrl || fileUrl === 'pending') return;
 
     try {
-      // Extract the key: everything after the bucket/region part of the URL
-      // Example URL: https://my-bucket.s3.us-east-1.amazonaws.com/kyc/ids/abc-id.jpg
       const urlParts = fileUrl.split('.amazonaws.com/');
       if (urlParts.length < 2) return;
       const key = urlParts[1];
@@ -59,13 +68,11 @@ export class StorageService {
         }),
       );
 
-      console.log(`[StorageService] Cleaned up orphaned file: ${key}`);
-    } catch (error) {
-      console.error(
-        `[StorageService] Failed to delete file: ${fileUrl}`,
-        error,
+      this.logger.log(`Cleaned up orphaned file: ${key}`);
+    } catch (error: unknown) {
+      this.logger.error(
+        `Failed to delete file: ${fileUrl} — ${this.formatError(error)}`,
       );
-      // We do not throw here to prevent obscuring the primary registration error
     }
   }
 }

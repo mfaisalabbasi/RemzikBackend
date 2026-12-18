@@ -22,6 +22,10 @@ import { BlockchainService } from '../blockchain/blockchain.service';
 import { TradeStatus } from 'src/secondary-market/trade/enums/trade-status.enum';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
+type TradeWithOptionalProduct = Omit<Trade, 'productId'> & {
+  productId?: string | null;
+};
+
 @Injectable()
 export class DisputeService {
   private readonly logger = new Logger(DisputeService.name);
@@ -40,7 +44,11 @@ export class DisputeService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  async createDispute(userId: string, dto: CreateDisputeDto) {
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  async createDispute(userId: string, dto: CreateDisputeDto): Promise<Dispute> {
     const savedDispute = await this.dataSource.transaction(async (manager) => {
       const existingDispute = await manager.findOne(Dispute, {
         where: { referenceId: dto.referenceId },
@@ -69,11 +77,11 @@ export class DisputeService {
         try {
           await this.escrowService.disputeEscrow(dto.referenceId, manager);
           await manager.update(Trade, dto.referenceId, {
-            status: 'DISPUTED' as any,
+            status: 'DISPUTED' as TradeStatus,
           });
         } catch (e: unknown) {
           throw new BadRequestException(
-            `Financial link failed: ${e instanceof Error ? e.message : 'Unknown error'}`,
+            `Financial link failed: ${this.formatError(e)}`,
           );
         }
       }
@@ -102,8 +110,10 @@ export class DisputeService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send dispute creation notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send dispute creation notification: ${this.formatError(err)}`,
+      );
     }
 
     return savedDispute;
@@ -113,7 +123,7 @@ export class DisputeService {
     disputeId: string,
     adminId: string,
     dto: ResolveDisputeDto,
-  ) {
+  ): Promise<Dispute> {
     return await this.disputeMutex.runExclusive(async () => {
       const dispute = await this.disputeRepo.findOne({
         where: { id: disputeId },
@@ -159,9 +169,9 @@ export class DisputeService {
             );
           }
 
-          const tokenAmount = trade.units.toString();
+          const tokenAmount = String(trade.units);
           this.logger.log(
-            `Initiating on-chain settlement for listingId=${trade.listingId}, tokenAmount=${tokenAmount}`,
+            `Initiating on-chain settlement for listingId=${String(trade.listingId)}, tokenAmount=${tokenAmount}`,
           );
 
           try {
@@ -179,13 +189,17 @@ export class DisputeService {
             txReceipt = receipt;
             txHash = receipt.hash;
             this.logger.log(`On-chain settlement succeeded. TX: ${txHash}`);
-          } catch (blockchainErr: any) {
+          } catch (blockchainErr: unknown) {
             this.logger.error(
               'RAW BLOCKCHAIN SETTLEMENT ERROR:',
               blockchainErr,
             );
+            const errObj = blockchainErr as {
+              reason?: string;
+              message?: string;
+            };
             throw new BadRequestException(
-              `On-chain release failed: ${blockchainErr.reason || blockchainErr.message}`,
+              `On-chain release failed: ${errObj.reason || errObj.message || this.formatError(blockchainErr)}`,
             );
           }
         }
@@ -234,9 +248,9 @@ export class DisputeService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send dispute resolution notification: ${err}`,
+          `Failed to send dispute resolution notification: ${this.formatError(err)}`,
         );
       }
 
@@ -249,15 +263,15 @@ export class DisputeService {
     targetStatus: DisputeStatus,
     manager: EntityManager,
     receipt?: ethers.TransactionReceipt,
-  ) {
-    const trade = await manager.getRepository(Trade).findOne({
+  ): Promise<void> {
+    const trade = (await manager.getRepository(Trade).findOne({
       where: { id: referenceId },
       relations: ['buyer', 'buyer.user', 'seller', 'seller.user', 'asset'],
-    });
+    })) as TradeWithOptionalProduct | null;
 
     if (!trade) throw new BadRequestException('Trade not found');
 
-    const productId = (trade as any).productId ?? null;
+    const productId = trade.productId ?? null;
 
     switch (targetStatus) {
       case DisputeStatus.RESOLVED_FAVOR_BUYER:
@@ -299,10 +313,10 @@ export class DisputeService {
             status: TradeStatus.COMPLETED,
           });
           this.logger.log('Local financial resolution completed successfully.');
-        } catch (dbErr: any) {
+        } catch (dbErr: unknown) {
           this.logger.error('DB FINANCIAL RESOLUTION ERROR:', dbErr);
           throw new InternalServerErrorException(
-            `Database update failed: ${dbErr.message}`,
+            `Database update failed: ${this.formatError(dbErr)}`,
           );
         }
         break;
@@ -313,7 +327,7 @@ export class DisputeService {
   }
 
   async getUserDisputes(userId: string): Promise<Dispute[]> {
-    return await this.disputeRepo.find({
+    return this.disputeRepo.find({
       where: { userId },
       order: { createdAt: 'DESC' },
       relations: ['trade'],
@@ -321,7 +335,7 @@ export class DisputeService {
   }
 
   async getAllDisputes(): Promise<Dispute[]> {
-    return await this.disputeRepo.find({
+    return this.disputeRepo.find({
       order: { createdAt: 'DESC' },
       relations: ['trade'],
     });

@@ -6,6 +6,7 @@ import {
   BadRequestException,
   UseGuards,
   Param,
+  Logger,
 } from '@nestjs/common';
 import { TradeService } from './trade.service';
 import { CreateTradeDto } from './dto/create-trade.dto';
@@ -18,15 +19,37 @@ import { KycGuard } from 'src/auth/guards/kyc.guard';
 import { UserRole } from 'src/user/enums/user-role.enum';
 import { InvestorProfile } from 'src/investor/investor.entity';
 import { CurrentUser } from 'src/auth/decorators/current-user.decorator';
+import { SettlementMode } from './trade.entity';
+import { TradeStatus } from './enums/trade-status.enum';
+
+interface CreateIntentBody {
+  listingId: string;
+  settlementMode?: SettlementMode;
+}
+
+interface SubmitTxBody {
+  txHash: string;
+}
+
+interface ExecuteTradeBody {
+  settlementMode?: SettlementMode;
+  txHash?: string;
+}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('secondary-market/trade')
 export class TradeController {
+  private readonly logger = new Logger(TradeController.name);
+
   constructor(
     private readonly tradeService: TradeService,
     @InjectRepository(InvestorProfile)
     private readonly investorRepo: Repository<InvestorProfile>,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   @Post('create')
   @UseGuards(KycGuard)
@@ -48,20 +71,12 @@ export class TradeController {
     return this.tradeService.createTrade(sellerProfile, dto);
   }
 
-  // =========================================================
-  // ON-CHAIN TRADE INTENT
-  // =========================================================
-
   @Post('intent')
   @UseGuards(KycGuard)
   @Roles(UserRole.INVESTOR)
   async createIntent(
     @CurrentUser('userId') userId: string,
-    @Body()
-    body: {
-      listingId: string;
-      settlementMode?: 'OFF_CHAIN' | 'ON_CHAIN';
-    },
+    @Body() body: CreateIntentBody,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
 
@@ -76,13 +91,9 @@ export class TradeController {
     return this.tradeService.createTradeIntent(
       body.listingId,
       buyerProfile,
-      body?.settlementMode || 'ON_CHAIN',
+      body?.settlementMode || SettlementMode.ON_CHAIN,
     );
   }
-
-  // =========================================================
-  // SUBMIT INVESTOR-SIGNED ON-CHAIN TX
-  // =========================================================
 
   @Post(':id/submit-tx')
   @UseGuards(KycGuard)
@@ -90,24 +101,18 @@ export class TradeController {
   async submitTransaction(
     @CurrentUser('userId') userId: string,
     @Param('id') tradeId: string,
-    @Body() body: { txHash: string },
+    @Body() body: SubmitTxBody,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
 
-    // 1. Save and bind the transaction hash to the trade intent record
     await this.tradeService.submitOnChainTransaction(
       userId,
       tradeId,
       body.txHash,
     );
 
-    // 2. Immediately trigger on-chain verification pipeline & final settlement
     return this.tradeService.verifyOnChainTrade(tradeId, body.txHash);
   }
-
-  // =========================================================
-  // LEGACY EXECUTE ROUTE (Supports both Off-Chain Escrow & On-Chain Sync)
-  // =========================================================
 
   @Post('execute/:listingId')
   @UseGuards(KycGuard)
@@ -115,11 +120,7 @@ export class TradeController {
   async execute(
     @CurrentUser('userId') userId: string,
     @Param('listingId') listingId: string,
-    @Body()
-    body: {
-      settlementMode?: 'OFF_CHAIN' | 'ON_CHAIN';
-      txHash?: string;
-    },
+    @Body() body: ExecuteTradeBody,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
 
@@ -131,9 +132,9 @@ export class TradeController {
     if (!buyerProfile)
       throw new BadRequestException('Investor profile for buyer not found');
 
-    const mode = body?.settlementMode || 'OFF_CHAIN';
+    const mode = body?.settlementMode || SettlementMode.OFF_CHAIN;
 
-    if (mode === 'ON_CHAIN') {
+    if (mode === SettlementMode.ON_CHAIN) {
       if (!body?.txHash) {
         throw new BadRequestException(
           'Transaction hash is required for on-chain sync',
@@ -146,13 +147,8 @@ export class TradeController {
       );
     }
 
-    // Fallback to existing off-chain escrow execution flow
     return this.tradeService.executeTrade(listingId, buyerProfile, mode);
   }
-
-  // =========================================================
-  // LIVE TRADE STATUS & AUTO-VERIFICATION
-  // =========================================================
 
   @Get(':id/db-status')
   @Roles(UserRole.INVESTOR)
@@ -160,18 +156,18 @@ export class TradeController {
     @CurrentUser('userId') userId: string,
     @Param('id') id: string,
   ) {
-    // 1. If PENDING and a transaction hash exists, auto-trigger on-chain verification check
     try {
       const current = await this.tradeService.getLiveStatus(id, userId);
 
-      if (current && current.status === ('PENDING' as any) && current.txHash) {
+      if (current && current.status === TradeStatus.PENDING && current.txHash) {
         await this.tradeService.verifyOnChainTrade(id, current.txHash);
       }
-    } catch (error: any) {
-      console.log('Trade auto-verification check warning:', error?.message);
+    } catch (error: unknown) {
+      this.logger.warn(
+        `Trade auto-verification check warning: ${this.formatError(error)}`,
+      );
     }
 
-    // 2. Return freshest state from DB
     return this.tradeService.getLiveStatus(id, userId);
   }
 
@@ -195,12 +191,8 @@ export class TradeController {
     @Param('tradeId') tradeId: string,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
-    return await this.tradeService.settleTrade(tradeId, userId);
+    return this.tradeService.settleTrade(tradeId, userId);
   }
-
-  // =========================================================
-  // CANCEL / ROLLBACK ON-CHAIN TRADE INTENT
-  // =========================================================
 
   @Post(':id/cancel-intent')
   @UseGuards(KycGuard)

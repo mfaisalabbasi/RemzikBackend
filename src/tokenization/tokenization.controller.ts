@@ -7,12 +7,20 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request as ExpressRequest } from 'express';
 import { TokenizationService } from './tokenization.service';
 import { CreateTokenizationDto } from './dto/create-tokenization.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt.gaurd';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '../user/enums/user-role.enum';
+
+interface AuthenticatedRequest extends ExpressRequest {
+  user?: {
+    userId?: string;
+    id?: string;
+  };
+}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('tokenization')
@@ -31,7 +39,7 @@ export class TokenizationController {
   @Post('products/:productId')
   @Roles(UserRole.ADMIN)
   tokenizeProduct(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('productId') productId: string,
     @Body() dto: CreateTokenizationDto,
@@ -49,7 +57,7 @@ export class TokenizationController {
   @Post(':assetId')
   @Roles(UserRole.ADMIN)
   tokenize(
-    @Req() req,
+    @Req() req: AuthenticatedRequest,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('assetId') assetId: string,
     @Body() dto: CreateTokenizationDto,

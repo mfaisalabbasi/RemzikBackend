@@ -1,6 +1,13 @@
-// src/admin/dto/admin-action.dto.ts
-import { IsEnum, IsUUID, IsOptional, IsString } from 'class-validator';
+import {
+  IsEnum,
+  IsUUID,
+  IsOptional,
+  IsString,
+  IsNumber,
+  IsPositive,
+} from 'class-validator';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
+
 export class AdminActionDto {
   @IsEnum(AdminAction)
   action: AdminAction;
@@ -11,4 +18,10 @@ export class AdminActionDto {
   @IsOptional()
   @IsString()
   reason?: string;
+}
+
+export class UpdateAssetPriceDto {
+  @IsNumber()
+  @IsPositive()
+  newPrice: number;
 }

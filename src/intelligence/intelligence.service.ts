@@ -49,8 +49,6 @@ export class IntelligenceService {
     }
   }
 
-  // --- PUBLIC QUERIES ---
-
   async findAllPublished(
     query: QueryIntelligenceDto,
   ): Promise<IntelligencePost[]> {
@@ -98,8 +96,6 @@ export class IntelligenceService {
     return post;
   }
 
-  // --- ADMIN QUERIES & MUTATIONS ---
-
   async findAllAdmin(query: QueryIntelligenceDto): Promise<IntelligencePost[]> {
     const qb = this.postRepo.createQueryBuilder('post');
 
@@ -145,8 +141,10 @@ export class IntelligenceService {
   ): Promise<IntelligencePost> {
     const post = await this.findOneAdmin(id);
 
-    if (dto.slug || (dto.title && dto.title !== post.title && !post.slug)) {
-      const targetSlug = this.slugify(dto.slug ?? dto.title!);
+    const slugSource =
+      dto.slug ?? (dto.title && !post.slug ? dto.title : undefined);
+    if (slugSource) {
+      const targetSlug = this.slugify(slugSource);
       post.slug = await this.ensureUniqueSlug(targetSlug, id);
     }
 
@@ -167,8 +165,6 @@ export class IntelligenceService {
     await this.postRepo.remove(post);
     return { deleted: true, id };
   }
-
-  // --- NEWSLETTER ---
 
   async subscribeNewsletter(
     dto: SubscribeNewsletterDto,

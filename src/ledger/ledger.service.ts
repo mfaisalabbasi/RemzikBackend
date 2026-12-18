@@ -24,18 +24,19 @@ export class LedgerService {
 
     if (realTransactions.length > 0) return realTransactions;
 
+    const now = new Date();
     return [
       {
-        id: `dummy-init-${userId}`, // Unique ID per user
+        id: `dummy-init-${userId}`,
         userId,
         amount: 15000.0,
         type: LedgerType.CREDIT,
         source: LedgerSource.INVESTMENT_CONFIRMATION,
         note: 'Initial Portfolio Deposit (Demo)',
-        createdAt: new Date(),
-        updatedAt: new Date(),
+        createdAt: now,
+        updatedAt: now,
       },
-    ] as LedgerEntry[];
+    ];
   }
 
   async createEntry(
@@ -54,7 +55,7 @@ export class LedgerService {
       source,
       note,
     });
-    return await repo.save(entry);
+    return repo.save(entry);
   }
 
   async record(
@@ -68,10 +69,10 @@ export class LedgerService {
       note?: string;
     },
     manager?: EntityManager,
-  ) {
+  ): Promise<LedgerEntry> {
     const repo = this.getRepo(manager);
     const entry = repo.create(data);
-    return await repo.save(entry);
+    return repo.save(entry);
   }
 
   async recordDisputeAdjustment(
@@ -79,14 +80,17 @@ export class LedgerService {
     amount: number,
     referenceId: string,
     manager?: EntityManager,
-  ) {
+    source: LedgerSource = LedgerSource.ADMIN_ADJUSTMENT,
+  ): Promise<LedgerEntry> {
     const repo = this.getRepo(manager);
-    return await repo.save({
+    const entry = repo.create({
       userId,
       type: LedgerType.DISPUTE_ADJUSTMENT,
+      source,
       amount: Number(amount),
       reference: referenceId,
     });
+    return repo.save(entry);
   }
 
   async findByFilter(

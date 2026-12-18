@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager } from 'typeorm';
+import { Repository, EntityManager, FindOptionsWhere } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Mutex } from 'async-mutex';
 import * as crypto from 'crypto';
@@ -45,13 +45,17 @@ export class ListingService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private async assertSellerWhitelisted(userId: string): Promise<void> {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new NotFoundException('User account not found.');
     }
 
-    const walletAddress = String((user as any).walletAddress || '').trim();
+    const walletAddress = String(user.walletAddress || '').trim();
     if (!walletAddress || !ethers.isAddress(walletAddress)) {
       throw new BadRequestException(
         'A valid verified wallet address is required before listing on the secondary market.',
@@ -93,7 +97,8 @@ export class ListingService {
 
     if (linkedProducts.length > 0) {
       const tokenizedProduct =
-        linkedProducts.find((p) => !!p.tokenAddress) || linkedProducts[0];
+        linkedProducts.find((p) => Boolean(p.tokenAddress)) ||
+        linkedProducts[0];
       return {
         productId: tokenizedProduct.id,
         tokenAddress: tokenizedProduct.tokenAddress || null,
@@ -108,14 +113,12 @@ export class ListingService {
     assetId: string,
     productId?: string | null,
   ): Promise<number> {
-    const where: Record<string, any> = {
+    const where: FindOptionsWhere<SecondaryMarketListing> = {
       sellerId: userId,
       assetId,
       status: ListingStatus.ACTIVE,
+      ...(productId ? { productId } : {}),
     };
-    if (productId) {
-      where.productId = productId;
-    }
 
     const activeListings = await this.listingRepo.find({ where });
     return activeListings.reduce((sum, l) => sum + Number(l.unitsForSale), 0);
@@ -129,7 +132,7 @@ export class ListingService {
   ): Promise<SecondaryMarketListing> {
     await this.assertSellerWhitelisted(sellerId);
 
-    return await this.listingMutex.runExclusive(async () => {
+    return this.listingMutex.runExclusive(async () => {
       const isActive = await this.blockchainService.isListingActive(listingId);
       if (!isActive) {
         throw new BadRequestException(
@@ -190,9 +193,9 @@ export class ListingService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send listing creation notification: ${err}`,
+          `Failed to send listing creation notification: ${this.formatError(err)}`,
         );
       }
 
@@ -210,13 +213,13 @@ export class ListingService {
   }> {
     await this.assertSellerWhitelisted(sellerId);
 
-    return await this.listingMutex.runExclusive(async () => {
+    return this.listingMutex.runExclusive(async () => {
       const { productId, tokenAddress } = await this.resolveTrancheContext(
         dto.assetId,
         dto.productId,
       );
 
-      return await this.listingRepo.manager.transaction(async (manager) => {
+      return this.listingRepo.manager.transaction(async (manager) => {
         const staleQuery = manager
           .createQueryBuilder()
           .delete()
@@ -242,25 +245,34 @@ export class ListingService {
           dto.assetId,
         );
 
-        const whereClause = productId
-          ? [
-              {
-                sellerId,
-                assetId: dto.assetId,
-                productId,
-                status: ListingStatus.ACTIVE,
-              },
-              {
-                sellerId,
-                assetId: dto.assetId,
-                productId,
-                status: ListingStatus.PENDING,
-              },
-            ]
-          : [
-              { sellerId, assetId: dto.assetId, status: ListingStatus.ACTIVE },
-              { sellerId, assetId: dto.assetId, status: ListingStatus.PENDING },
-            ];
+        const whereClause: FindOptionsWhere<SecondaryMarketListing>[] =
+          productId
+            ? [
+                {
+                  sellerId,
+                  assetId: dto.assetId,
+                  productId,
+                  status: ListingStatus.ACTIVE,
+                },
+                {
+                  sellerId,
+                  assetId: dto.assetId,
+                  productId,
+                  status: ListingStatus.PENDING,
+                },
+              ]
+            : [
+                {
+                  sellerId,
+                  assetId: dto.assetId,
+                  status: ListingStatus.ACTIVE,
+                },
+                {
+                  sellerId,
+                  assetId: dto.assetId,
+                  status: ListingStatus.PENDING,
+                },
+              ];
 
         const existingListings = await manager.find(SecondaryMarketListing, {
           where: whereClause,
@@ -313,7 +325,7 @@ export class ListingService {
   ): Promise<SecondaryMarketListing> {
     await this.assertSellerWhitelisted(userId);
 
-    return await this.listingMutex.runExclusive(async () => {
+    return this.listingMutex.runExclusive(async () => {
       const isActive = await this.blockchainService.isListingActive(listingId);
       if (!isActive) {
         throw new BadRequestException(
@@ -353,7 +365,7 @@ export class ListingService {
             lockedListing.txHash = txHash;
           }
 
-          return await manager.save(SecondaryMarketListing, lockedListing);
+          return manager.save(SecondaryMarketListing, lockedListing);
         },
       );
 
@@ -374,9 +386,9 @@ export class ListingService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send listing confirmation notification: ${err}`,
+          `Failed to send listing confirmation notification: ${this.formatError(err)}`,
         );
       }
 
@@ -444,14 +456,14 @@ export class ListingService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
+      } catch (err: unknown) {
         this.logger.error(
-          `Failed to send listing cancellation notification: ${err}`,
+          `Failed to send listing cancellation notification: ${this.formatError(err)}`,
         );
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.logger.error(
-        `Failed to delete listing ${listingId}: ${error.message}`,
+        `Failed to delete listing ${listingId}: ${this.formatError(error)}`,
       );
       throw new InternalServerErrorException('Database deletion failed.');
     }

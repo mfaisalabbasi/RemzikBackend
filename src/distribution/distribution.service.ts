@@ -6,7 +6,13 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager, DataSource, MoreThan } from 'typeorm';
+import {
+  Repository,
+  EntityManager,
+  DataSource,
+  MoreThan,
+  FindOptionsWhere,
+} from 'typeorm';
 import { Distribution, DistributionMode } from './distribution.entity';
 import { Ownership } from '../ownership/ownership.entity';
 import { WalletService } from 'src/wallet/wallet.service';
@@ -30,6 +36,39 @@ const DISTRIBUTION_TRIGGER_ROLES: OrganizationRole[] = [
   OrganizationRole.FINANCE,
 ];
 
+type AssetWithOptionalProduct = Omit<Asset, 'products'> & {
+  products?: InvestmentProduct[];
+  tokenAddress?: string;
+};
+
+type AssetWithProducts = Omit<Asset, 'products'> & {
+  products?: InvestmentProduct[];
+  tokenAddress?: string;
+};
+
+type IncomeWithOptionalProduct = Omit<AssetIncome, 'productId'> & {
+  productId?: string | null;
+};
+
+export interface ApprovalSummary {
+  totalGross: number;
+  remzikRevenue: number;
+  netInvestorPayout: number;
+  batchId: string;
+  productId: string | null;
+  assetAddress: string;
+  anchorTxHash: string | null;
+  offChainCount: number;
+  onChainCount: number;
+  merkleRoot: string | null;
+  totalOnChainAmount: number;
+}
+
+export interface ApprovalResult {
+  success: boolean;
+  summary: ApprovalSummary;
+}
+
 @Injectable()
 export class DistributionService {
   private readonly logger = new Logger(DistributionService.name);
@@ -50,8 +89,12 @@ export class DistributionService {
     private readonly auditService: OrganizationAuditService,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private resolveTokenAddressForAsset(
-    asset: any,
+    asset: AssetWithOptionalProduct | undefined,
     productId?: string | null,
   ): string | undefined {
     const products: InvestmentProduct[] = Array.isArray(asset?.products)
@@ -151,12 +194,12 @@ export class DistributionService {
     }
 
     return await this.dataSource.transaction(async (manager) => {
-      const income = await manager
+      const income = (await manager
         .getRepository(AssetIncome)
         .createQueryBuilder('income')
         .setLock('pessimistic_write')
         .where('income.id = :incomeId', { incomeId })
-        .getOne();
+        .getOne()) as IncomeWithOptionalProduct | null;
 
       if (!income) {
         throw new NotFoundException('Income record not found.');
@@ -179,10 +222,10 @@ export class DistributionService {
         requestedOrgId,
       );
 
-      const resolvedProductId = productId ?? (income as any).productId ?? null;
+      const resolvedProductId = productId ?? income.productId ?? null;
 
       income.isDistributed = true;
-      await manager.save(income);
+      await manager.save(AssetIncome, income);
 
       return this.triggerYieldDistribution(
         partnerUserId,
@@ -237,7 +280,7 @@ export class DistributionService {
         );
       }
 
-      const ownershipWhere: any = resolvedProductId
+      const ownershipWhere: FindOptionsWhere<Ownership> = resolvedProductId
         ? { assetId, productId: resolvedProductId, units: MoreThan(0) }
         : { assetId, units: MoreThan(0) };
 
@@ -300,8 +343,8 @@ export class DistributionService {
             period: new Date().toISOString(),
             status: PayoutStatus.PENDING,
             distributionMode: preferredMode,
-            batchId: batchId,
-          } as any),
+            batchId,
+          }),
         );
       }
 
@@ -349,9 +392,9 @@ export class DistributionService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send distribution batch notification: ${err}`,
+        `Failed to send distribution batch notification: ${this.formatError(err)}`,
       );
     }
 
@@ -362,7 +405,7 @@ export class DistributionService {
     batchId: string,
     actorUserId?: string,
     requestedOrgId?: string,
-  ) {
+  ): Promise<ApprovalResult> {
     const cleanBatchId = batchId.trim();
 
     const pendingPayouts = await this.distributionRepo.find({
@@ -400,14 +443,21 @@ export class DistributionService {
     const batchProductId =
       pendingPayouts[0].productId ?? pendingPayouts[0].product?.id ?? null;
     const resolvedAssetAddress = this.resolveTokenAddressForAsset(
-      pendingPayouts[0].asset,
+      pendingPayouts[0].asset as AssetWithProducts,
       batchProductId,
     );
 
-    const totalGrossAmount = pendingPayouts.reduce(
-      (sum, p) => sum + Number(p.amount),
-      0,
-    );
+    const totalGrossAmount =
+      Math.round(
+        pendingPayouts.reduce((sum, p) => sum + Number(p.amount || 0), 0) * 100,
+      ) / 100;
+
+    if (!Number.isFinite(totalGrossAmount) || totalGrossAmount <= 0) {
+      throw new BadRequestException(
+        `Distribution batch ${cleanBatchId} has an invalid gross amount (${totalGrossAmount}).`,
+      );
+    }
+
     const platformFee =
       Math.round(totalGrossAmount * this.PLATFORM_FEE_PERCENT * 100) / 100;
     const totalNetToInvestors =
@@ -547,36 +597,30 @@ export class DistributionService {
             .parseUnits(totalNetToInvestors.toFixed(2), this.TOKEN_DECIMALS)
             .toString();
 
-          const tx = await this.blockchainService.recordYieldOnChain(
+          const tx = (await this.blockchainService.recordYieldOnChain(
             cleanBatchId,
             notaryTargetAddress,
             netInvestorPayoutWei,
-          );
+          )) as { hash?: string };
           anchorTxHash = tx?.hash || null;
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
+        const errObj = error as { reason?: string; message?: string };
         this.logger.error(
-          `On-chain yield anchoring failed for batch ${cleanBatchId}: ${error?.message}`,
+          `On-chain yield anchoring failed for batch ${cleanBatchId}: ${this.formatError(error)}`,
         );
         throw new BadRequestException(
-          `On-chain yield anchoring failed (batch remains PENDING): ${error?.reason || error?.message}`,
+          `On-chain yield anchoring failed (batch remains PENDING): ${errObj.reason || errObj.message || this.formatError(error)}`,
         );
       }
     }
 
-    let result: any;
+    let result: ApprovalResult;
     try {
       result = await this.dataSource.transaction(async (manager) => {
         await this.walletService.debitAvailable(
           partnerUserId,
           totalGrossAmount,
-          manager,
-        );
-        await this.walletService.credit(
-          partnerUserId,
-          0,
-          LedgerSource.DISTRIBUTION,
-          `DEBIT: Yield Payout for ${assetTitle}`,
           manager,
         );
 
@@ -591,13 +635,15 @@ export class DistributionService {
         }
 
         for (const item of offChainAllocations) {
-          await this.walletService.creditEarned(
-            item.payout.investor.user.id,
-            item.netYield,
-            LedgerSource.DISTRIBUTION,
-            `CREDIT: Yield from ${assetTitle} (Net of Platform Fee)`,
-            manager,
-          );
+          if (item.netYield > 0) {
+            await this.walletService.creditEarned(
+              item.payout.investor.user.id,
+              item.netYield,
+              LedgerSource.DISTRIBUTION,
+              `CREDIT: Yield from ${assetTitle} (Net of Platform Fee)`,
+              manager,
+            );
+          }
 
           item.payout.status = PayoutStatus.PAID;
           item.payout.amount = item.netYield;
@@ -609,7 +655,7 @@ export class DistributionService {
           const proofArray = proofs[i] || [];
           entry.payout.merkleProof = proofArray;
           entry.payout.amount = entry.netYield;
-          entry.payout.status = 'READY' as PayoutStatus;
+          entry.payout.status = PayoutStatus.READY;
           entry.payout.distributionMode = DistributionMode.ON_CHAIN;
 
           await manager.query(
@@ -635,10 +681,10 @@ export class DistributionService {
           },
         };
       });
-    } catch (dbErr: any) {
+    } catch (dbErr: unknown) {
       if (anchorTxHash) {
         this.logger.error(
-          `[CRITICAL SYNC ALERT] Batch ${cleanBatchId} anchored on-chain (txHash=${anchorTxHash}), but DB commit failed: ${dbErr?.message}`,
+          `[CRITICAL SYNC ALERT] Batch ${cleanBatchId} anchored on-chain (txHash=${anchorTxHash}), but DB commit failed: ${this.formatError(dbErr)}`,
         );
       }
       throw dbErr;
@@ -692,7 +738,7 @@ export class DistributionService {
         ORDER BY "requestedAt" ASC
       `,
         [requestedOrgId],
-      );
+      ) as Promise<unknown>;
     }
 
     return this.dataSource.query(`
@@ -711,7 +757,7 @@ export class DistributionService {
       WHERE d.status::text IN ('PENDING', 'PENDING_CLAIM')
       GROUP BY d."batchId", d."productId", p."productName", a."title", d."period"
       ORDER BY "requestedAt" ASC
-    `);
+    `) as Promise<unknown>;
   }
 
   async rejectDistributionBatch(
@@ -761,7 +807,7 @@ export class DistributionService {
   async getUserMerkleProof(batchId: string, userId: string) {
     const cleanBatchId = batchId.trim();
 
-    const rows = await this.dataSource.query(
+    const rows = (await this.dataSource.query(
       `SELECT d.id, d."batchId", d."productId", d.amount, d."merkleProof", u."walletAddress", d.status
        FROM distributions d
        JOIN "investor_profiles" i ON d."investorId" = i.id
@@ -771,7 +817,15 @@ export class DistributionService {
          AND d."distributionMode" = 'ON_CHAIN'
        LIMIT 1`,
       [cleanBatchId, userId],
-    );
+    )) as Array<{
+      id: string;
+      batchId: string;
+      productId: string | null;
+      amount: string | number;
+      merkleProof: unknown;
+      walletAddress: string;
+      status: string;
+    }>;
 
     if (!rows || rows.length === 0) {
       throw new NotFoundException(
@@ -781,7 +835,7 @@ export class DistributionService {
 
     const record = rows[0];
 
-    if (record.status === PayoutStatus.PAID) {
+    if (record.status === String(PayoutStatus.PAID)) {
       throw new BadRequestException('This yield has already been claimed.');
     }
 
@@ -792,7 +846,7 @@ export class DistributionService {
     }
 
     const amtFloat = Number(record.amount);
-    if (isNaN(amtFloat)) {
+    if (Number.isNaN(amtFloat)) {
       throw new BadRequestException(
         'Invalid payout amount format in distribution record.',
       );
@@ -809,7 +863,7 @@ export class DistributionService {
       productId: record.productId || null,
       account: normalizedAddress,
       amount: weiAmountString,
-      proof: record.merkleProof,
+      proof: record.merkleProof as string[],
     };
   }
 
@@ -860,7 +914,7 @@ export class DistributionService {
     if (!result.alreadyConfirmed) {
       try {
         this.logger.log(
-          `📢 Triggering distribution.claimed notification for user: ${userId}`,
+          `Triggering distribution.claimed notification for user: ${userId}`,
         );
         await this.notificationOrchestrator.buildAndSave(
           userId,
@@ -873,12 +927,13 @@ export class DistributionService {
           },
         );
         this.logger.log(
-          `✅ Claim notification successfully created and dispatched.`,
+          `Claim notification successfully created and dispatched.`,
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const stack = err instanceof Error ? err.stack : undefined;
         this.logger.error(
-          `❌ Failed to send claim notification FULL ERROR: ${err?.message}`,
-          err?.stack,
+          `Failed to send claim notification FULL ERROR: ${this.formatError(err)}`,
+          stack,
         );
       }
     }

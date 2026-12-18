@@ -1,38 +1,50 @@
-import { Controller, Get, Post, Body, Req, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Req,
+  UseGuards,
+  BadRequestException,
+} from '@nestjs/common';
+import type { Request as ExpressRequest } from 'express';
 import { WalletService } from './wallet.service';
 import { JwtAuthGuard } from '../auth/guards/jwt.gaurd';
 import { LedgerService } from 'src/ledger/ledger.service';
 
+interface AuthenticatedRequest extends ExpressRequest {
+  user: {
+    userId: string;
+  };
+}
+
 @Controller('wallet')
-@UseGuards(JwtAuthGuard) // Applied to the whole controller for security
+@UseGuards(JwtAuthGuard)
 export class WalletController {
   constructor(
     private readonly walletService: WalletService,
     private readonly ledgerService: LedgerService,
   ) {}
 
-  /**
-   * Returns the current user's wallet balances.
-   */
   @Get('me')
-  async getMyWallet(@Req() req) {
+  async getMyWallet(@Req() req: AuthenticatedRequest) {
     return this.walletService.getWallet(req.user.userId);
   }
 
-  /**
-   * Returns the full transaction history (Ledger) for the user.
-   */
   @Get('transactions')
-  async getMyTransactions(@Req() req) {
+  async getMyTransactions(@Req() req: AuthenticatedRequest) {
     return this.ledgerService.findByUser(req.user.userId);
   }
 
-  /**
-   * DUMMY TOP-UP: Allows adding funds to the wallet for testing.
-   * Future: This will be replaced by a Payment Gateway Webhook.
-   */
   @Post('dummy-topup')
-  async topup(@Req() req, @Body('amount') amount: number) {
-    return this.walletService.topUpDummy(req.user.userId, amount);
+  async topup(
+    @Req() req: AuthenticatedRequest,
+    @Body('amount') amount: number,
+  ) {
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      throw new BadRequestException('Amount must be a positive number.');
+    }
+    return this.walletService.topUpDummy(req.user.userId, numericAmount);
   }
 }

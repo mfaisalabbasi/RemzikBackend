@@ -18,9 +18,6 @@ export class InvestmentHandler {
     private readonly ownershipService: OwnershipService,
   ) {}
 
-  /**
-   * Processes token release / transfer events from Treasury Vaults or Asset tokens.
-   */
   async handleEvent(eventData: {
     tokenAddress: string;
     treasuryAddress: string;
@@ -42,14 +39,11 @@ export class InvestmentHandler {
       .trim()
       .toLowerCase();
     if (!/^0x[a-f0-9]{64}$/.test(normalizedTxHash)) {
-      this.logger.warn(
-        `⚠️ Ignoring indexer event with invalid txHash: ${txHash}`,
-      );
+      this.logger.warn(`Ignoring indexer event with invalid txHash: ${txHash}`);
       return;
     }
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
-      // 1. Idempotency guard: check if this specific txHash was already recorded
       const existingInvestment = await manager
         .createQueryBuilder(Investment, 'inv')
         .setLock('pessimistic_write')
@@ -59,7 +53,7 @@ export class InvestmentHandler {
       if (existingInvestment) {
         if (existingInvestment.status === InvestmentStatus.CONFIRMED) {
           this.logger.warn(
-            `⚠️ Transaction ${txHash} already confirmed. Skipping duplicate asset/share mutation.`,
+            `Transaction ${txHash} already confirmed. Skipping duplicate asset/share mutation.`,
           );
           return;
         }
@@ -75,13 +69,12 @@ export class InvestmentHandler {
             existingInvestment.confirmedAt || new Date();
           await manager.save(Investment, existingInvestment);
           this.logger.warn(
-            `⚠️ Transaction ${txHash} already recorded on active investment ${existingInvestment.id}; marked CONFIRMED.`,
+            `Transaction ${txHash} already recorded on active investment ${existingInvestment.id}; marked CONFIRMED.`,
           );
           return;
         }
       }
 
-      // 2. Resolve Investor Profile (case-insensitive wallet match)
       const investor = await manager
         .createQueryBuilder(InvestorProfile, 'investor')
         .innerJoinAndSelect('investor.user', 'user')
@@ -92,12 +85,11 @@ export class InvestmentHandler {
 
       if (!investor) {
         this.logger.error(
-          `❌ Investor profile not found for wallet: ${recipientWallet}`,
+          `Investor profile not found for wallet: ${recipientWallet}`,
         );
         return;
       }
 
-      // 3. Resolve InvestmentProduct & underlying Asset using tokenAddress
       const product = await manager
         .createQueryBuilder(InvestmentProduct, 'product')
         .leftJoinAndSelect('product.asset', 'asset')
@@ -109,7 +101,7 @@ export class InvestmentHandler {
       const asset = product?.asset;
       if (!product || !asset) {
         this.logger.error(
-          `❌ InvestmentProduct or Asset not found in DB for token address: ${tokenAddress}`,
+          `InvestmentProduct or Asset not found in DB for token address: ${tokenAddress}`,
         );
         return;
       }
@@ -123,7 +115,7 @@ export class InvestmentHandler {
       const parsedUnits = Number(amountUnits);
       if (!Number.isFinite(parsedUnits) || parsedUnits <= 0) {
         this.logger.error(
-          `❌ Invalid amountUnits "${amountUnits}" in event for tx ${txHash}`,
+          `Invalid amountUnits "${amountUnits}" in event for tx ${txHash}`,
         );
         return;
       }
@@ -143,7 +135,7 @@ export class InvestmentHandler {
 
         if (strictAvailability && currentAvailable < unitsToDeduct) {
           this.logger.error(
-            `❌ Late tx ${txHash} arrived after timeout, but only ${currentAvailable} of ${unitsToDeduct} shares remain available on token ${token.id}. Manual reconciliation required.`,
+            `Late tx ${txHash} arrived after timeout, but only ${currentAvailable} of ${unitsToDeduct} shares remain available on token ${token.id}. Manual reconciliation required.`,
           );
           return false;
         }
@@ -190,7 +182,6 @@ export class InvestmentHandler {
         );
       };
 
-      // 4A. Check for an active (PENDING or PROCESSING) investment intent without another txHash
       const activeIntent = await manager
         .createQueryBuilder(Investment, 'inv')
         .setLock('pessimistic_write')
@@ -223,12 +214,11 @@ export class InvestmentHandler {
         await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
 
         this.logger.log(
-          `✅ [InvestmentIndexer] Confirmed active investment intent ${activeIntent.id} | Shares Allocated | Tx: ${txHash}`,
+          `[InvestmentIndexer] Confirmed active investment intent ${activeIntent.id} | Shares Allocated | Tx: ${txHash}`,
         );
         return;
       }
 
-      // 4B. Check if a previously timed-out / FAILED intent settled late on-chain
       const timedOutIntent =
         existingInvestment &&
         existingInvestment.status === InvestmentStatus.FAILED
@@ -278,12 +268,11 @@ export class InvestmentHandler {
         await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
 
         this.logger.log(
-          `✅ [InvestmentIndexer Late Settlement] Confirmed previously timed-out intent ${timedOutIntent.id} | Tx: ${txHash}`,
+          `[InvestmentIndexer Late Settlement] Confirmed previously timed-out intent ${timedOutIntent.id} | Tx: ${txHash}`,
         );
         return;
       }
 
-      // 5. Self-Healing Path: No prior intent found; reserve shares once and record confirmed investment
       await deductAvailableSharesIfNeeded(parsedUnits, false);
       await applyTrancheFundingAndOwnership(parsedUnits, totalCost);
 
@@ -304,7 +293,7 @@ export class InvestmentHandler {
       await manager.save(Investment, newInvestment);
 
       this.logger.log(
-        `✅ [InvestmentIndexer Self-Healed] Synced token release for wallet ${recipientWallet} | Tx: ${txHash} | Block: ${blockNumber}`,
+        `[InvestmentIndexer Self-Healed] Synced token release for wallet ${recipientWallet} | Tx: ${txHash} | Block: ${blockNumber}`,
       );
     });
   }

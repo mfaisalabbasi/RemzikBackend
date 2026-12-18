@@ -7,8 +7,18 @@ import {
   Req,
   Query,
 } from '@nestjs/common';
-import { NotificationsService } from './notifications.service';
+import type { Request as ExpressRequest } from 'express';
+import {
+  NotificationsService,
+  type NotificationFeedItem,
+} from './notifications.service';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
+
+interface AuthenticatedRequest extends ExpressRequest {
+  user: {
+    userId: string;
+  };
+}
 
 @Controller('notifications')
 @UseGuards(JwtAuthGuard)
@@ -17,15 +27,17 @@ export class NotificationsController {
 
   @Get()
   async getMyNotifications(
-    @Req() req: any,
-    @Query('role') role?: string, // 👈 FIXED: Added Query parameter to capture the role
-  ) {
-    // Passes the role from the URL to the service
+    @Req() req: AuthenticatedRequest,
+    @Query('role') role?: string,
+  ): Promise<NotificationFeedItem[]> {
     return this.service.getByUser(req.user.userId, role);
   }
 
   @Patch(':id/read')
-  async markAsRead(@Req() req: any, @Param('id') id: string) {
+  async markAsRead(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+  ): Promise<{ success: boolean }> {
     return this.service.markAsRead(id, req.user.userId);
   }
 }

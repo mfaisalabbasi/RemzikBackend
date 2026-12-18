@@ -12,6 +12,11 @@ import { InvestmentProduct } from 'src/asset/investment-product.entity';
 import { BlockchainService } from 'src/blockchain/blockchain.service';
 import { AssetStatus } from 'src/asset/enums/asset-status.enum';
 
+interface ChainTxReceipt {
+  hash?: string;
+  transactionHash?: string;
+}
+
 @Injectable()
 export class OracleService {
   private readonly logger = new Logger(OracleService.name);
@@ -24,6 +29,10 @@ export class OracleService {
     private readonly productRepo: Repository<InvestmentProduct>,
     private readonly blockchainService: BlockchainService,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private resolveTargetProduct(
     products: InvestmentProduct[],
@@ -92,20 +101,19 @@ export class OracleService {
     const min = (price * 90n) / 100n;
     const max = (price * 110n) / 100n;
 
-    return await this.mutex.runExclusive(async () => {
+    return this.mutex.runExclusive(async () => {
       try {
         this.logger.log(
           `Syncing price band to Oracle for product ${targetProduct.id} (asset: ${assetId})`,
         );
 
-        const receipt: any =
-          await this.blockchainService.updatePriceBandOnChain(
-            tokenAddress,
-            min.toString(),
-            max.toString(),
-          );
+        const receipt = (await this.blockchainService.updatePriceBandOnChain(
+          tokenAddress,
+          min.toString(),
+          max.toString(),
+        )) as ChainTxReceipt;
 
-        const txHash: string = receipt.hash || receipt.transactionHash;
+        const txHash = receipt.hash || receipt.transactionHash || '';
 
         await this.productRepo.update(targetProduct.id, {
           lastPriceSync: new Date(),
@@ -118,9 +126,9 @@ export class OracleService {
           `Price sync successful for asset ${assetId} (product: ${targetProduct.id}). Hash: ${txHash}`,
         );
         return txHash;
-      } catch (error: any) {
+      } catch (error: unknown) {
         this.logger.error(
-          `Blockchain failure for asset ${assetId}: ${error.message}`,
+          `Blockchain failure for asset ${assetId}: ${this.formatError(error)}`,
         );
 
         await this.assetRepo.update(assetId, {

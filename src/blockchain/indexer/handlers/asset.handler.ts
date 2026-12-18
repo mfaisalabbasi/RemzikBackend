@@ -10,6 +10,10 @@ export class AssetEventHandler {
 
   constructor(private readonly dataSource: DataSource) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async handleAssetPodDeployed(
     tokenAddress: string,
     treasuryAddress: string,
@@ -20,13 +24,11 @@ export class AssetEventHandler {
     const productRepo = this.dataSource.getRepository(InvestmentProduct);
 
     try {
-      // 1. Exact match by tokenAddress or tranche productName
       let product = await productRepo.findOne({
         where: [{ tokenAddress }, { productName: assetName }],
         relations: ['asset'],
       });
 
-      // 2. Fallback only if a single un-tokenized tranche exists for an APPROVED asset matching assetName
       if (!product) {
         const candidates = await productRepo.find({
           where: {
@@ -41,7 +43,7 @@ export class AssetEventHandler {
           product = candidates[0];
         } else if (candidates.length > 1) {
           this.logger.warn(
-            `⚠️ Ambiguous AssetPodDeployed for "${assetName}" (${candidates.length} un-tokenized tranches found). Skipping fallback sync; Token: ${tokenAddress}, Tx: ${txHash}`,
+            `Ambiguous AssetPodDeployed for "${assetName}" (${candidates.length} un-tokenized tranches found). Skipping fallback sync; Token: ${tokenAddress}, Tx: ${txHash}`,
           );
           return;
         }
@@ -49,7 +51,7 @@ export class AssetEventHandler {
 
       if (!product) {
         this.logger.warn(
-          `⚠️ AssetPodDeployed event received for "${assetName}" (Token: ${tokenAddress}), but no matching product tranche found in DB. (Tx: ${txHash})`,
+          `AssetPodDeployed event received for "${assetName}" (Token: ${tokenAddress}), but no matching product tranche found in DB. (Tx: ${txHash})`,
         );
         return;
       }
@@ -76,12 +78,13 @@ export class AssetEventHandler {
       await productRepo.save(product);
 
       this.logger.log(
-        `✅ [Synced] Tranche Pod synced for "${product.productName}" (Asset: ${product.asset?.title}) -> Token: ${tokenAddress} (Tx: ${txHash})`,
+        `[Synced] Tranche Pod synced for "${product.productName}" (Asset: ${product.asset?.title}) -> Token: ${tokenAddress} (Tx: ${txHash})`,
       );
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const stack = error instanceof Error ? error.stack : undefined;
       this.logger.error(
-        `❌ Failed to handle AssetPodDeployed event for token ${tokenAddress}: ${error.message}`,
-        error.stack,
+        `Failed to handle AssetPodDeployed event for token ${tokenAddress}: ${this.formatError(error)}`,
+        stack,
       );
     }
   }

@@ -60,6 +60,10 @@ export class OrganizationService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   private normalizeEmail(email: string): string {
     return email.trim().toLowerCase();
   }
@@ -197,9 +201,9 @@ export class OrganizationService {
             timestamp: new Date(),
           },
         );
-      } catch (notifErr) {
+      } catch (notifErr: unknown) {
         this.logger.error(
-          `Failed to create in-app invitation notification: ${notifErr}`,
+          `Failed to create in-app invitation notification: ${this.formatError(notifErr)}`,
         );
       }
     }

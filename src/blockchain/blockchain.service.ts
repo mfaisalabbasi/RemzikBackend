@@ -14,22 +14,27 @@ import * as YieldNotaryABI from './abi/YieldNotary.json';
 import * as RemzikAssetTokenABI from './abi/RemzikAssetToken.json';
 import * as PropertyGovernanceABI from './abi/PropertyGovernance.json';
 
+interface AbiArtifact {
+  abi?: ethers.InterfaceAbi;
+  bytecode?: string;
+}
+
 @Injectable()
 export class BlockchainService implements OnModuleInit {
   private readonly logger = new Logger(BlockchainService.name);
 
-  private provider: ethers.JsonRpcProvider;
-  private adminWallet: Wallet;
-  private managedSigner: NonceManager;
+  private readonly provider: ethers.JsonRpcProvider;
+  private readonly adminWallet: Wallet;
+  private readonly managedSigner: NonceManager;
 
-  private registryContract: ethers.Contract;
-  private factoryContract: ethers.Contract;
-  private marketplaceContract: ethers.Contract;
-  private yieldNotaryContract: ethers.Contract;
+  private readonly registryContract: ethers.Contract;
+  private readonly factoryContract: ethers.Contract;
+  private readonly marketplaceContract: ethers.Contract;
+  private readonly yieldNotaryContract: ethers.Contract;
 
-  private privy: PrivyClient;
+  private readonly privy: PrivyClient;
 
-  private chainId: number;
+  private readonly chainId: number;
 
   private readonly treasuryVaultInterface = new ethers.Interface([
     'function deposit(address stablecoin, uint256 amount) external',
@@ -114,13 +119,13 @@ export class BlockchainService implements OnModuleInit {
 
     this.registryContract = new ethers.Contract(
       registryAddress,
-      (RemzikIdentityRegistryABI as any).abi || RemzikIdentityRegistryABI,
+      this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact),
       this.managedSigner,
     );
 
     this.factoryContract = new ethers.Contract(
       factoryAddress,
-      (AssetFactoryABI as any).abi || AssetFactoryABI,
+      this.extractAbi(AssetFactoryABI as AbiArtifact),
       this.managedSigner,
     );
 
@@ -141,9 +146,17 @@ export class BlockchainService implements OnModuleInit {
 
     this.yieldNotaryContract = new ethers.Contract(
       yieldNotaryAddress,
-      (YieldNotaryABI as any).abi || YieldNotaryABI,
+      this.extractAbi(YieldNotaryABI as AbiArtifact),
       this.managedSigner,
     );
+  }
+
+  private extractAbi(artifact: AbiArtifact): ethers.InterfaceAbi {
+    return (artifact.abi || artifact) as ethers.InterfaceAbi;
+  }
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
   }
 
   async onModuleInit(): Promise<void> {
@@ -175,23 +188,23 @@ export class BlockchainService implements OnModuleInit {
   }
 
   getRegistryAddress(): string {
-    return this.registryContract.target as string;
+    return String(this.registryContract.target);
   }
 
   getFactoryAddress(): string {
-    return this.factoryContract.target as string;
+    return String(this.factoryContract.target);
   }
 
   getMarketplaceAddress(): string {
     return this.configService.get<string>('MARKETPLACE_CONTRACT_ADDRESS')!;
   }
 
-  getRegistryAbi(): any {
-    return (RemzikIdentityRegistryABI as any).abi || RemzikIdentityRegistryABI;
+  getRegistryAbi(): ethers.InterfaceAbi {
+    return this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact);
   }
 
-  getFactoryAbi(): any {
-    return (AssetFactoryABI as any).abi || AssetFactoryABI;
+  getFactoryAbi(): ethers.InterfaceAbi {
+    return this.extractAbi(AssetFactoryABI as AbiArtifact);
   }
 
   private normalizeAddress(address: string, fieldName: string): string {
@@ -291,7 +304,7 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    const decimals = await tokenContract.decimals();
+    const decimals: unknown = await tokenContract.decimals();
 
     return Number(decimals);
   }
@@ -313,7 +326,8 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    return BigInt(await tokenContract.allowance(owner, spender));
+    const allowance: unknown = await tokenContract.allowance(owner, spender);
+    return BigInt(allowance as string | number | bigint);
   }
 
   async hasInvestorTokenAllowance(params: {
@@ -344,7 +358,8 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    return BigInt(await tokenContract.balanceOf(wallet));
+    const balance: unknown = await tokenContract.balanceOf(wallet);
+    return BigInt(balance as string | number | bigint);
   }
 
   async verifyInvestmentTransaction(params: {
@@ -469,7 +484,7 @@ export class BlockchainService implements OnModuleInit {
       };
     }
 
-    let decodedDeposit: readonly any[];
+    let decodedDeposit: ethers.Result;
 
     try {
       decodedDeposit = this.treasuryVaultInterface.decodeFunctionData(
@@ -488,11 +503,11 @@ export class BlockchainService implements OnModuleInit {
     }
 
     const decodedStablecoin = this.normalizeAddress(
-      decodedDeposit[0],
+      String(decodedDeposit[0]),
       'decodedStablecoin',
     );
 
-    const decodedAmount = BigInt(decodedDeposit[1]);
+    const decodedAmount = BigInt(decodedDeposit[1] as string | number | bigint);
 
     if (decodedStablecoin.toLowerCase() !== expectedStablecoin.toLowerCase()) {
       return {
@@ -530,14 +545,14 @@ export class BlockchainService implements OnModuleInit {
 
         if (parsed && parsed.name === 'StablecoinDeposited') {
           const investor = this.normalizeAddress(
-            parsed.args[0],
+            String(parsed.args[0]),
             'deposit investor',
           );
           const stablecoin = this.normalizeAddress(
-            parsed.args[2],
+            String(parsed.args[2]),
             'deposit stablecoin',
           );
-          const amount = BigInt(parsed.args[3]);
+          const amount = BigInt(parsed.args[3] as string | number | bigint);
 
           if (
             investor.toLowerCase() === expectedSender.toLowerCase() &&
@@ -576,14 +591,14 @@ export class BlockchainService implements OnModuleInit {
 
         if (parsed && parsed.name === 'Transfer') {
           const from = this.normalizeAddress(
-            parsed.args[0],
+            String(parsed.args[0]),
             'stablecoin transfer from',
           );
           const to = this.normalizeAddress(
-            parsed.args[1],
+            String(parsed.args[1]),
             'stablecoin transfer to',
           );
-          const amount = BigInt(parsed.args[2]);
+          const amount = BigInt(parsed.args[2] as string | number | bigint);
 
           if (
             from.toLowerCase() === expectedSender.toLowerCase() &&
@@ -625,14 +640,14 @@ export class BlockchainService implements OnModuleInit {
 
           if (parsed && parsed.name === 'Transfer') {
             const from = this.normalizeAddress(
-              parsed.args[0],
+              String(parsed.args[0]),
               'asset token transfer from',
             );
             const to = this.normalizeAddress(
-              parsed.args[1],
+              String(parsed.args[1]),
               'asset token transfer to',
             );
-            const amount = BigInt(parsed.args[2]);
+            const amount = BigInt(parsed.args[2] as string | number | bigint);
 
             if (
               from.toLowerCase() === expectedTarget.toLowerCase() &&
@@ -734,9 +749,10 @@ export class BlockchainService implements OnModuleInit {
       }
 
       return { success: true };
-    } catch (error: any) {
-      this.logger.error(`Error verifying on-chain intent: ${error.message}`);
-      return { success: false, reason: error.message };
+    } catch (error: unknown) {
+      const message = this.formatError(error);
+      this.logger.error(`Error verifying on-chain intent: ${message}`);
+      return { success: false, reason: message };
     }
   }
 
@@ -746,7 +762,18 @@ export class BlockchainService implements OnModuleInit {
         `Provisioning Privy recovery wallet for Privy user ${privyUserId}`,
       );
 
-      const wallet = await this.privy.wallets().create({
+      const walletsApi = (
+        this.privy as unknown as {
+          wallets: () => {
+            create: (params: {
+              chain_type: string;
+              owner: { user_id: string };
+            }) => Promise<{ address?: string }>;
+          };
+        }
+      ).wallets();
+
+      const wallet = await walletsApi.create({
         chain_type: 'ethereum',
         owner: { user_id: privyUserId },
       });
@@ -757,8 +784,10 @@ export class BlockchainService implements OnModuleInit {
 
       this.logger.log(`Privy recovery wallet created: ${wallet.address}`);
       return wallet.address;
-    } catch (error: any) {
-      this.logger.error(`Privy wallet provisioning failed: ${error.message}`);
+    } catch (error: unknown) {
+      this.logger.error(
+        `Privy wallet provisioning failed: ${this.formatError(error)}`,
+      );
       throw error;
     }
   }
@@ -787,17 +816,23 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const currentAllowance = BigInt(
-      await tokenContract.allowance(ownerAddress, spender),
+    const currentAllowance: unknown = await tokenContract.allowance(
+      ownerAddress,
+      spender,
     );
 
-    if (currentAllowance >= amountWei) return;
+    if (BigInt(currentAllowance as string | number | bigint) >= amountWei) {
+      return;
+    }
 
     this.logger.warn(
       `Admin stablecoin allowance too low. Approving ${spender}.`,
     );
 
-    const tx = await tokenContract.approve(spender, ethers.MaxUint256);
+    const tx = (await tokenContract.approve(
+      spender,
+      ethers.MaxUint256,
+    )) as ethers.ContractTransactionResponse;
     const receipt = await tx.wait();
 
     if (!receipt || receipt.status !== 1) {
@@ -844,10 +879,11 @@ export class BlockchainService implements OnModuleInit {
       }
 
       return receipt;
-    } catch (error: any) {
-      this.logger.error(`Admin blockchain execution failed: ${error.message}`);
+    } catch (error: unknown) {
+      const message = this.formatError(error);
+      this.logger.error(`Admin blockchain execution failed: ${message}`);
       throw new InternalServerErrorException(
-        `Blockchain execution failed: ${error.message}`,
+        `Blockchain execution failed: ${message}`,
       );
     }
   }
@@ -891,12 +927,12 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const tx = await recoveryContract.recoverWallet(
+    const tx = (await recoveryContract.recoverWallet(
       normalizedToken,
       normalizedOldWallet,
       normalizedNewWallet,
       parsedAmount,
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -908,21 +944,17 @@ export class BlockchainService implements OnModuleInit {
     return tx.hash;
   }
 
-  // ============================================================
-  // MARKETPLACE (FINAL PRODUCTION ALIGNED SETTLEMENT)
-  // ============================================================
-
   async settleTrade(
     listingId: string,
-    sellerAddress: string,
+    _sellerAddress: string,
     buyerAddress: string,
     purchaseAmount: string | bigint,
   ) {
-    const tx = await this.marketplaceContract.releaseOffChainEscrowTrade(
+    const tx = (await this.marketplaceContract.releaseOffChainEscrowTrade(
       listingId,
       buyerAddress,
       BigInt(purchaseAmount),
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -942,13 +974,13 @@ export class BlockchainService implements OnModuleInit {
     amount: string | bigint,
     pricePerUnit: string | bigint,
   ) {
-    const tx = await this.marketplaceContract.createListing(
+    const tx = (await this.marketplaceContract.createListing(
       listingId,
       tokenAddress,
       paymentToken,
       BigInt(amount),
       BigInt(pricePerUnit),
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -963,10 +995,10 @@ export class BlockchainService implements OnModuleInit {
     listingId: string,
     purchaseAmount: string | bigint,
   ) {
-    const tx = await this.marketplaceContract.executeOnChainTrade(
+    const tx = (await this.marketplaceContract.executeOnChainTrade(
       listingId,
       BigInt(purchaseAmount),
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -981,15 +1013,21 @@ export class BlockchainService implements OnModuleInit {
 
   async isListingActive(listingId: string): Promise<boolean> {
     try {
-      const listing = await this.marketplaceContract.getListing(listingId);
+      const listing = (await this.marketplaceContract.getListing(
+        listingId,
+      )) as {
+        active?: boolean;
+        seller?: string;
+        [key: number]: unknown;
+      };
 
       const isActive = listing.active ?? listing[5];
       const seller = listing.seller ?? listing[0];
 
       return Boolean(isActive) && seller !== ethers.ZeroAddress;
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.logger.error(
-        `Listing verification failed for ${listingId}: ${error.message}`,
+        `Listing verification failed for ${listingId}: ${this.formatError(error)}`,
       );
       return false;
     }
@@ -1008,11 +1046,15 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    const allowance = BigInt(
-      await tokenContract.allowance(sellerWallet, spenderAddress),
+    const allowance: unknown = await tokenContract.allowance(
+      sellerWallet,
+      spenderAddress,
     );
 
-    return allowance >= ethers.parseUnits(requiredAmount, decimals);
+    return (
+      BigInt(allowance as string | number | bigint) >=
+      ethers.parseUnits(requiredAmount, decimals)
+    );
   }
 
   async getAllowance(
@@ -1026,7 +1068,8 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    return BigInt(await tokenContract.allowance(owner, spender));
+    const allowance: unknown = await tokenContract.allowance(owner, spender);
+    return BigInt(allowance as string | number | bigint);
   }
 
   async getAssetTokenBalance(
@@ -1037,13 +1080,9 @@ export class BlockchainService implements OnModuleInit {
     return balance.toString();
   }
 
-  // ============================================================
-  // ASSET FACTORY
-  // ============================================================
-
   async ensureFactoryLinked() {
-    const tokenDeployer = await this.factoryContract.tokenDeployer();
-    const govDeployer = await this.factoryContract.govDeployer();
+    const tokenDeployer = String(await this.factoryContract.tokenDeployer());
+    const govDeployer = String(await this.factoryContract.govDeployer());
 
     const envTokenDeployer = this.configService.get<string>(
       'TOKEN_DEPLOYER_ADDRESS',
@@ -1066,10 +1105,10 @@ export class BlockchainService implements OnModuleInit {
     ) {
       this.logger.warn('Linking deployers to AssetFactory...');
 
-      const tx = await this.factoryContract.setDeployers(
+      const tx = (await this.factoryContract.setDeployers(
         envTokenDeployer,
         envGovDeployer,
-      );
+      )) as ethers.ContractTransactionResponse;
 
       const receipt = await tx.wait();
 
@@ -1100,8 +1139,8 @@ export class BlockchainService implements OnModuleInit {
     const adminWalletAddress = await this.adminWallet.getAddress();
     const factoryAddress = await this.factoryContract.getAddress();
 
-    const tokenBytecode = (RemzikAssetTokenABI as any).bytecode;
-    const govBytecode = (PropertyGovernanceABI as any).bytecode;
+    const tokenBytecode = (RemzikAssetTokenABI as AbiArtifact).bytecode;
+    const govBytecode = (PropertyGovernanceABI as AbiArtifact).bytecode;
 
     if (!tokenBytecode)
       throw new Error('RemzikAssetToken bytecode is missing.');
@@ -1137,7 +1176,7 @@ export class BlockchainService implements OnModuleInit {
       ],
     );
 
-    const tx = await this.factoryContract.deployAssetWithBytecode(
+    const tx = (await this.factoryContract.deployAssetWithBytecode(
       tokenBytecode,
       tokenArgs,
       govBytecode,
@@ -1147,7 +1186,7 @@ export class BlockchainService implements OnModuleInit {
       formattedPropertyId,
       adminWalletAddress,
       { gasLimit: 5_000_000n },
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -1161,12 +1200,15 @@ export class BlockchainService implements OnModuleInit {
 
     for (const log of receipt.logs) {
       try {
-        const parsedLog = this.factoryContract.interface.parseLog(log as any);
+        const parsedLog = this.factoryContract.interface.parseLog({
+          topics: [...log.topics],
+          data: log.data,
+        });
 
         if (parsedLog?.name === 'AssetPodDeployed') {
-          deployedTokenAddress = parsedLog.args.tokenAddress;
-          deployedTreasuryAddress = parsedLog.args.treasuryAddress;
-          deployedGovAddress = parsedLog.args.governanceAddress;
+          deployedTokenAddress = String(parsedLog.args.tokenAddress);
+          deployedTreasuryAddress = String(parsedLog.args.treasuryAddress);
+          deployedGovAddress = String(parsedLog.args.governanceAddress);
           break;
         }
       } catch {
@@ -1193,10 +1235,12 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const existingToken = await govContract.token();
+    const existingToken = String(await govContract.token());
 
     if (existingToken === ethers.ZeroAddress) {
-      const linkTx = await govContract.setToken(deployedTokenAddress);
+      const linkTx = (await govContract.setToken(
+        deployedTokenAddress,
+      )) as ethers.ContractTransactionResponse;
       const linkReceipt = await linkTx.wait();
 
       if (!linkReceipt || linkReceipt.status !== 1) {
@@ -1228,11 +1272,11 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const tx = await oracleContract.setPriceBand(
+    const tx = (await oracleContract.setPriceBand(
       tokenAddress,
       BigInt(min),
       BigInt(max),
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -1245,7 +1289,10 @@ export class BlockchainService implements OnModuleInit {
 
   async registerIdentity(investorWallet: string, status: boolean) {
     const wallet = this.normalizeAddress(investorWallet, 'investorWallet');
-    const tx = await this.registryContract.registerIdentity(wallet, status);
+    const tx = (await this.registryContract.registerIdentity(
+      wallet,
+      status,
+    )) as ethers.ContractTransactionResponse;
     const receipt = await tx.wait();
 
     if (!receipt || receipt.status !== 1) {
@@ -1257,7 +1304,10 @@ export class BlockchainService implements OnModuleInit {
 
   async toggleFreeze(investorWallet: string, shouldFreeze: boolean) {
     const wallet = this.normalizeAddress(investorWallet, 'investorWallet');
-    const tx = await this.registryContract.toggleFreeze(wallet, shouldFreeze);
+    const tx = (await this.registryContract.toggleFreeze(
+      wallet,
+      shouldFreeze,
+    )) as ethers.ContractTransactionResponse;
     const receipt = await tx.wait();
 
     if (!receipt || receipt.status !== 1) {
@@ -1306,13 +1356,13 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    const isPaused = await tokenContract.paused().catch(() => false);
+    const isPaused = Boolean(await tokenContract.paused().catch(() => false));
     if (isPaused) throw new Error('Asset token is paused.');
 
     const parsedAmount = ethers.parseUnits(amountUnits, decimals);
-    const vaultBalance = BigInt(await tokenContract.balanceOf(treasury));
+    const vaultBalance: unknown = await tokenContract.balanceOf(treasury);
 
-    if (vaultBalance < parsedAmount) {
+    if (BigInt(vaultBalance as string | number | bigint) < parsedAmount) {
       throw new Error(
         `TreasuryVault balance insufficient. Required=${parsedAmount}, available=${vaultBalance}`,
       );
@@ -1326,11 +1376,11 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const tx = await treasuryVaultContract.releaseTokens(
+    const tx = (await treasuryVaultContract.releaseTokens(
       token,
       recipient,
       parsedAmount,
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -1348,11 +1398,11 @@ export class BlockchainService implements OnModuleInit {
   ) {
     const hashedBatchId = this.formatBatchIdToBytes32(batchId);
 
-    const tx = await this.yieldNotaryContract.recordYield(
+    const tx = (await this.yieldNotaryContract.recordYield(
       hashedBatchId,
       propertyAddress,
       BigInt(totalNetYieldWei),
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -1373,13 +1423,13 @@ export class BlockchainService implements OnModuleInit {
 
     const hashedBatchId = this.formatBatchIdToBytes32(batchId);
 
-    const tx = await this.yieldNotaryContract.recordYieldWithMerkle(
+    const tx = (await this.yieldNotaryContract.recordYieldWithMerkle(
       hashedBatchId,
       propertyAddress,
       merkleRoot,
       BigInt(totalOnChainAmountWei),
       { gasLimit: 300_000n },
-    );
+    )) as ethers.ContractTransactionResponse;
 
     const receipt = await tx.wait();
 
@@ -1420,10 +1470,10 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const tx = await governanceContract.createProposal(
+    const tx = (await governanceContract.createProposal(
       cleanDescription,
       Math.floor(numericDuration),
-    );
+    )) as ethers.ContractTransactionResponse;
     const receipt = await tx.wait();
 
     if (!receipt || receipt.status !== 1) {
@@ -1450,7 +1500,9 @@ export class BlockchainService implements OnModuleInit {
       this.managedSigner,
     );
 
-    const tx = await governanceContract.executeProposal(numericProposalId);
+    const tx = (await governanceContract.executeProposal(
+      numericProposalId,
+    )) as ethers.ContractTransactionResponse;
     const receipt = await tx.wait();
 
     if (!receipt || receipt.status !== 1) {
@@ -1479,7 +1531,7 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    return governanceContract.proposals(numericProposalId);
+    return governanceContract.proposals(numericProposalId) as Promise<unknown>;
   }
 
   async triggerLiquidationOnChain(governanceAddress: string) {
@@ -1495,7 +1547,8 @@ export class BlockchainService implements OnModuleInit {
     );
 
     try {
-      const tx = await governanceContract.emergencyLiquidate();
+      const tx =
+        (await governanceContract.emergencyLiquidate()) as ethers.ContractTransactionResponse;
       const receipt = await tx.wait();
 
       if (!receipt || receipt.status !== 1) {
@@ -1503,11 +1556,16 @@ export class BlockchainService implements OnModuleInit {
       }
 
       return tx;
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const errObj = error as {
+        message?: string;
+        data?: string;
+        info?: { error?: { data?: string } };
+      };
       if (
-        error.message?.includes('EnforcedPause') ||
-        error.data === '0xd93c0665' ||
-        error?.info?.error?.data === '0xd93c0665'
+        errObj.message?.includes('EnforcedPause') ||
+        errObj.data === '0xd93c0665' ||
+        errObj.info?.error?.data === '0xd93c0665'
       ) {
         this.logger.warn(
           `Governance contract ${governance} appears to already be paused/liquidated.`,
@@ -1552,7 +1610,13 @@ export class BlockchainService implements OnModuleInit {
       this.provider,
     );
 
-    const [min, max] = await oracleContract.getPriceBand(tokenAddress);
-    return { min: BigInt(min), max: BigInt(max) };
+    const [min, max] = (await oracleContract.getPriceBand(tokenAddress)) as [
+      unknown,
+      unknown,
+    ];
+    return {
+      min: BigInt(min as string | number | bigint),
+      max: BigInt(max as string | number | bigint),
+    };
   }
 }

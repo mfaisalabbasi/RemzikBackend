@@ -4,7 +4,18 @@ import {
   OnGatewayConnection,
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
+import { Logger } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
+import { BroadcastTarget } from './enums/broadcast-target.enum';
+
+export interface BroadcastEmitInput {
+  id: string;
+  title: string;
+  message: string;
+  target: BroadcastTarget | string;
+  createdAt?: Date | string;
+  isBroadcast?: boolean;
+}
 
 @WebSocketGateway({
   cors: { origin: '*' },
@@ -13,43 +24,41 @@ import { Server, Socket } from 'socket.io';
 export class BroadcastGateway
   implements OnGatewayConnection, OnGatewayDisconnect
 {
+  private readonly logger = new Logger(BroadcastGateway.name);
+
   @WebSocketServer()
   server!: Server;
 
   handleConnection(client: Socket) {
-    const role = client.handshake.query.role as string;
-    const userId = client.handshake.query.userId as string;
+    const rawRole = client.handshake.query.role;
+    const rawUserId = client.handshake.query.userId;
+    const role = typeof rawRole === 'string' ? rawRole : undefined;
+    const userId = typeof rawUserId === 'string' ? rawUserId : undefined;
 
-    // 1. JOIN PRIVATE USER ROOM (Crucial for sendTargeted)
     if (userId && userId !== 'undefined') {
       const privateRoom = `user-${userId}`;
-      client.join(privateRoom);
-      console.log(
-        `[Remzik] Client ${client.id} joined private room: ${privateRoom}`,
+      void client.join(privateRoom);
+      this.logger.log(
+        `Client ${client.id} joined private room: ${privateRoom}`,
       );
     }
 
-    // 2. JOIN ROLE ROOM (Standard Broadcasts)
     if (role && role !== 'undefined') {
-      // Standardize: 'INVESTORS' -> 'investor'
       const room = role.toLowerCase().trim().replace(/s$/, '');
-      client.join(room);
-      console.log(
-        `[Remzik] Client ${client.id} (Role: ${role}) joined room: ${room}`,
+      void client.join(room);
+      this.logger.log(
+        `Client ${client.id} (Role: ${role}) joined room: ${room}`,
       );
     } else {
-      console.log(
-        `[Remzik] Client ${client.id} connected without a valid role.`,
-      );
+      this.logger.log(`Client ${client.id} connected without a valid role.`);
     }
   }
 
   handleDisconnect(client: Socket) {
-    console.log(`Client disconnected: ${client.id}`);
+    this.logger.log(`Client disconnected: ${client.id}`);
   }
 
-  emitNewBroadcast(payload: any) {
-    // Force every property the frontend list needs
+  emitNewBroadcast(payload: BroadcastEmitInput) {
     const enhancedPayload = {
       ...payload,
       id: payload.id,
@@ -57,12 +66,13 @@ export class BroadcastGateway
       createdAt: new Date().toISOString(),
     };
 
-    if (payload.target === 'ALL') {
+    const targetStr = String(payload.target);
+    if (targetStr === String(BroadcastTarget.ALL)) {
       this.server.emit('broadcast:general', enhancedPayload);
     } else {
-      const room = payload.target.toLowerCase().trim().replace(/s$/, '');
+      const room = targetStr.toLowerCase().trim().replace(/s$/, '');
       this.server.to(room).emit('broadcast:targeted', enhancedPayload);
-      console.log(`[Remzik] Targeted broadcast sent to room: ${room}`);
+      this.logger.log(`Targeted broadcast sent to room: ${room}`);
     }
   }
 }

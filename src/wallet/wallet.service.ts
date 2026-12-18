@@ -24,7 +24,19 @@ export class WalletService {
     private readonly notificationOrchestrator: NotificationOrchestrator,
   ) {}
 
-  private getRepo(manager?: EntityManager) {
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  private assertPositiveAmount(amount: number): number {
+    const numeric = Number(amount);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      throw new BadRequestException('Amount must be a positive number.');
+    }
+    return numeric;
+  }
+
+  private getRepo(manager?: EntityManager): Repository<Wallet> {
     return manager ? manager.getRepository(Wallet) : this.walletRepo;
   }
 
@@ -46,11 +58,13 @@ export class WalletService {
   }
 
   async topUpDummy(userId: string, amount: number, manager?: EntityManager) {
+    const numericAmount = this.assertPositiveAmount(amount);
+
     const work = async (em: EntityManager) => {
-      await this.creditAvailable(userId, amount, em);
+      await this.creditAvailable(userId, numericAmount, em);
       return this.ledgerService.createEntry(
         userId,
-        amount,
+        numericAmount,
         LedgerType.CREDIT,
         LedgerSource.WALLET_DEPOSIT,
         'Demo Funds Top-up',
@@ -62,16 +76,17 @@ export class WalletService {
       ? await work(manager)
       : await this.walletRepo.manager.transaction(work);
 
-    // 🛡️ NOTIFICATION: Inform user wallet funded
     try {
       await this.notificationOrchestrator.buildAndSave(userId, 'wallet.topup', {
         title: 'Wallet Funded',
-        message: `Your wallet has been topped up with SAR ${amount.toLocaleString()}.`,
-        amount,
+        message: `Your wallet has been topped up with SAR ${numericAmount.toLocaleString()}.`,
+        amount: numericAmount,
         timestamp: new Date(),
       });
-    } catch (err) {
-      this.logger.error(`Failed to send wallet top-up notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send wallet top-up notification: ${this.formatError(err)}`,
+      );
     }
 
     return res;
@@ -129,12 +144,13 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     await repo
       .createQueryBuilder()
       .update(Wallet)
       .set({
-        availableBalance: () => `availableBalance + ${amount}`,
+        availableBalance: () => `availableBalance + ${numericAmount}`,
       })
       .where('userId = :userId', { userId })
       .execute();
@@ -145,10 +161,11 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     const wallet = await this.getOrCreateWallet(userId, manager);
 
-    if (Number(wallet.availableBalance) < amount) {
+    if (Number(wallet.availableBalance) < numericAmount) {
       throw new BadRequestException(
         'Insufficient available balance for this transaction',
       );
@@ -157,7 +174,7 @@ export class WalletService {
     await repo
       .createQueryBuilder()
       .update(Wallet)
-      .set({ availableBalance: () => `availableBalance - ${amount}` })
+      .set({ availableBalance: () => `availableBalance - ${numericAmount}` })
       .where('userId = :userId', { userId })
       .execute();
   }
@@ -169,20 +186,21 @@ export class WalletService {
     note?: string,
     manager?: EntityManager,
   ) {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     await repo
       .createQueryBuilder()
       .update(Wallet)
       .set({
-        availableBalance: () => `availableBalance + ${amount}`,
-        totalEarned: () => `totalEarned + ${amount}`,
+        availableBalance: () => `availableBalance + ${numericAmount}`,
+        totalEarned: () => `totalEarned + ${numericAmount}`,
       })
       .where('userId = :userId', { userId })
       .execute();
 
     return this.ledgerService.createEntry(
       userId,
-      amount,
+      numericAmount,
       LedgerType.CREDIT,
       source,
       note,
@@ -195,13 +213,14 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
-    await this.debitAvailable(userId, amount, manager);
+    await this.debitAvailable(userId, numericAmount, manager);
 
     await repo
       .createQueryBuilder()
       .update(Wallet)
-      .set({ lockedBalance: () => `lockedBalance + ${amount}` })
+      .set({ lockedBalance: () => `lockedBalance + ${numericAmount}` })
       .where('userId = :userId', { userId })
       .execute();
   }
@@ -211,13 +230,14 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     await repo
       .createQueryBuilder()
       .update(Wallet)
       .set({
-        lockedBalance: () => `lockedBalance - ${amount}`,
-        availableBalance: () => `availableBalance + ${amount}`,
+        lockedBalance: () => `lockedBalance - ${numericAmount}`,
+        availableBalance: () => `availableBalance + ${numericAmount}`,
       })
       .where('userId = :userId', { userId })
       .execute();
@@ -228,11 +248,12 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     const wallet = await this.getOrCreateWallet(userId, manager);
     const currentLocked = Number(wallet.pendingBalance || 0);
 
-    if (currentLocked < amount) {
+    if (currentLocked < numericAmount) {
       throw new BadRequestException(
         'Insufficient pending/locked funds for this payout',
       );
@@ -241,7 +262,7 @@ export class WalletService {
     await repo
       .createQueryBuilder()
       .update(Wallet)
-      .set({ pendingBalance: () => `pendingBalance - ${amount}` })
+      .set({ pendingBalance: () => `pendingBalance - ${numericAmount}` })
       .where('userId = :userId', { userId })
       .execute();
   }
@@ -251,30 +272,32 @@ export class WalletService {
     amount: number,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
-    await this.debitAvailable(userId, amount, manager);
+    await this.debitAvailable(userId, numericAmount, manager);
 
     await repo
       .createQueryBuilder()
       .update(Wallet)
-      .set({ pendingBalance: () => `pendingBalance + ${amount}` })
+      .set({ pendingBalance: () => `pendingBalance + ${numericAmount}` })
       .where('userId = :userId', { userId })
       .execute();
 
-    // 🛡️ NOTIFICATION: Inform user payout requested
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
         'wallet.payout_requested',
         {
           title: 'Payout Requested',
-          message: `Your withdrawal request of SAR ${amount.toLocaleString()} has been submitted.`,
-          amount,
+          message: `Your withdrawal request of SAR ${numericAmount.toLocaleString()} has been submitted.`,
+          amount: numericAmount,
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send payout request notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send payout request notification: ${this.formatError(err)}`,
+      );
     }
   }
 
@@ -284,12 +307,13 @@ export class WalletService {
     success: boolean,
     manager?: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const repo = this.getRepo(manager);
     if (success) {
       await repo
         .createQueryBuilder()
         .update(Wallet)
-        .set({ pendingBalance: () => `pendingBalance - ${amount}` })
+        .set({ pendingBalance: () => `pendingBalance - ${numericAmount}` })
         .where('userId = :userId', { userId })
         .execute();
     } else {
@@ -297,14 +321,13 @@ export class WalletService {
         .createQueryBuilder()
         .update(Wallet)
         .set({
-          pendingBalance: () => `pendingBalance - ${amount}`,
-          availableBalance: () => `availableBalance + ${amount}`,
+          pendingBalance: () => `pendingBalance - ${numericAmount}`,
+          availableBalance: () => `availableBalance + ${numericAmount}`,
         })
         .where('userId = :userId', { userId })
         .execute();
     }
 
-    // 🛡️ NOTIFICATION: Inform user payout finalized
     try {
       await this.notificationOrchestrator.buildAndSave(
         userId,
@@ -312,15 +335,15 @@ export class WalletService {
         {
           title: success ? 'Payout Completed' : 'Payout Failed',
           message: success
-            ? `Your payout of SAR ${amount.toLocaleString()} has been successfully processed.`
-            : `Your payout of SAR ${amount.toLocaleString()} failed and funds have been returned to your balance.`,
-          amount,
+            ? `Your payout of SAR ${numericAmount.toLocaleString()} has been successfully processed.`
+            : `Your payout of SAR ${numericAmount.toLocaleString()} failed and funds have been returned to your balance.`,
+          amount: numericAmount,
           timestamp: new Date(),
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to send payout finalization notification: ${err}`,
+        `Failed to send payout finalization notification: ${this.formatError(err)}`,
       );
     }
   }
@@ -337,10 +360,11 @@ export class WalletService {
     note?: string,
     manager?: EntityManager,
   ) {
-    await this.creditAvailable(userId, amount, manager);
+    const numericAmount = this.assertPositiveAmount(amount);
+    await this.creditAvailable(userId, numericAmount, manager);
     return this.ledgerService.createEntry(
       userId,
-      amount,
+      numericAmount,
       LedgerType.CREDIT,
       source,
       note,
@@ -356,20 +380,21 @@ export class WalletService {
     note: string,
     manager: EntityManager,
   ): Promise<void> {
-    await this.debitAvailable(fromUserId, amount, manager);
+    const numericAmount = this.assertPositiveAmount(amount);
+    await this.debitAvailable(fromUserId, numericAmount, manager);
     await this.ledgerService.createEntry(
       fromUserId,
-      amount,
+      numericAmount,
       LedgerType.DEBIT,
       source,
       note,
       manager,
     );
 
-    await this.creditAvailable(toUserId, amount, manager);
+    await this.creditAvailable(toUserId, numericAmount, manager);
     await this.ledgerService.createEntry(
       toUserId,
-      amount,
+      numericAmount,
       LedgerType.CREDIT,
       source,
       note,
@@ -383,24 +408,25 @@ export class WalletService {
     amount: number,
     manager: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
+    const buyerWallet = await this.getOrCreateWallet(buyerId, manager);
+    if (Number(buyerWallet.lockedBalance) < numericAmount) {
+      throw new BadRequestException('Insufficient escrowed funds for transfer');
+    }
+
     await manager.decrement(
       Wallet,
       { userId: buyerId },
       'lockedBalance',
-      amount,
+      numericAmount,
     );
 
     await manager.increment(
       Wallet,
       { userId: sellerId },
       'availableBalance',
-      amount,
+      numericAmount,
     );
-
-    const buyerWallet = await this.getOrCreateWallet(buyerId, manager);
-    if (Number(buyerWallet.lockedBalance) < 0) {
-      throw new BadRequestException('Insufficient escrowed funds for transfer');
-    }
   }
 
   async refund(
@@ -408,8 +434,9 @@ export class WalletService {
     amount: number,
     manager: EntityManager,
   ): Promise<void> {
+    const numericAmount = this.assertPositiveAmount(amount);
     const wallet = await this.getOrCreateWallet(userId, manager);
-    wallet.availableBalance = Number(wallet.availableBalance) + Number(amount);
+    wallet.availableBalance = Number(wallet.availableBalance) + numericAmount;
     await manager.save(wallet);
   }
 }

@@ -5,6 +5,9 @@ import { ListingStatus } from '../../../secondary-market/listing/enums/listing-s
 import { TradeService } from '../../../secondary-market/trade/trade.service';
 import { InvestorProfile } from '../../../investor/investor.entity';
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Injectable()
 export class MarketplaceHandler {
   private readonly logger = new Logger(MarketplaceHandler.name);
@@ -13,6 +16,10 @@ export class MarketplaceHandler {
     private readonly dataSource: DataSource,
     private readonly tradeService: TradeService,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
 
   private async resolveBuyerByAddressOrId(
     buyerIdentifier: string,
@@ -30,14 +37,16 @@ export class MarketplaceHandler {
       return byWallet;
     }
 
-    const byUserId = await investorRepo
-      .createQueryBuilder('investor')
-      .innerJoinAndSelect('investor.user', 'user')
-      .where('user.id = :userId', { userId: clean })
-      .getOne();
+    if (UUID_REGEX.test(clean)) {
+      const byUserId = await investorRepo
+        .createQueryBuilder('investor')
+        .innerJoinAndSelect('investor.user', 'user')
+        .where('user.id = :userId', { userId: clean })
+        .getOne();
 
-    if (byUserId) {
-      return byUserId;
+      if (byUserId) {
+        return byUserId;
+      }
     }
 
     throw new Error(
@@ -49,11 +58,11 @@ export class MarketplaceHandler {
     listingId: string,
     seller: string,
     token: string,
-    amount: bigint,
+    amount: bigint | string,
     txHash: string,
   ) {
     this.logger.log(
-      `📥 [Index] ListingCreated: ID=${listingId}, Seller=${seller}, Token=${token}, Amount=${amount.toString()}, Tx: ${txHash}`,
+      `[Index] ListingCreated: ID=${listingId}, Seller=${seller}, Token=${token}, Amount=${BigInt(amount).toString()}, Tx: ${txHash}`,
     );
 
     const listingRepo = this.dataSource.getRepository(SecondaryMarketListing);
@@ -61,7 +70,7 @@ export class MarketplaceHandler {
 
     if (!listing) {
       this.logger.warn(
-        `⚠️ Listing ${listingId} detected on-chain but not found in off-chain database.`,
+        `Listing ${listingId} detected on-chain but not found in off-chain database.`,
       );
       return;
     }
@@ -72,14 +81,12 @@ export class MarketplaceHandler {
 
     await listingRepo.save(listing);
     this.logger.log(
-      `✅ Listing ${listingId} successfully confirmed and active via indexer.`,
+      `Listing ${listingId} successfully confirmed and active via indexer.`,
     );
   }
 
   async handleListingCancelled(listingId: string, txHash: string) {
-    this.logger.log(
-      `🚫 [Index] ListingCancelled: ID=${listingId}, Tx: ${txHash}`,
-    );
+    this.logger.log(`[Index] ListingCancelled: ID=${listingId}, Tx: ${txHash}`);
 
     const listingRepo = this.dataSource.getRepository(SecondaryMarketListing);
     const listing = await listingRepo.findOne({ where: { id: listingId } });
@@ -87,11 +94,11 @@ export class MarketplaceHandler {
     if (listing) {
       await listingRepo.delete({ id: listingId });
       this.logger.log(
-        `✅ Listing ${listingId} successfully removed from DB via indexer cancellation.`,
+        `Listing ${listingId} successfully removed from DB via indexer cancellation.`,
       );
     } else {
       this.logger.warn(
-        `⚠️ Listing ${listingId} not found in DB during indexer cancellation event.`,
+        `Listing ${listingId} not found in DB during indexer cancellation event.`,
       );
     }
   }
@@ -100,11 +107,11 @@ export class MarketplaceHandler {
     listingId: string,
     seller: string,
     buyer: string,
-    price: bigint,
+    price: bigint | string,
     txHash: string,
   ) {
     this.logger.log(
-      `🤝 [Index] TradeExecuted: ID=${listingId}, Seller=${seller}, Buyer=${buyer}, Price=${price.toString()}, Tx: ${txHash}`,
+      `[Index] TradeExecuted: ID=${listingId}, Seller=${seller}, Buyer=${buyer}, Price=${BigInt(price).toString()}, Tx: ${txHash}`,
     );
 
     try {
@@ -112,11 +119,11 @@ export class MarketplaceHandler {
       await this.tradeService.syncOnChainTrade(listingId, buyerProfile, txHash);
 
       this.logger.log(
-        `✅ Off-chain escrow/trade settled & synchronized via indexer for listing ${listingId}`,
+        `Off-chain escrow/trade settled & synchronized via indexer for listing ${listingId}`,
       );
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.logger.error(
-        `❌ Failed to sync TradeExecuted for listing ${listingId}: ${error.message}`,
+        `Failed to sync TradeExecuted for listing ${listingId}: ${this.formatError(error)}`,
       );
       throw error;
     }
@@ -125,12 +132,12 @@ export class MarketplaceHandler {
   async handleOnChainTradeExecuted(
     listingId: string,
     buyer: string,
-    unitsBought: bigint,
-    totalCost: bigint,
+    unitsBought: bigint | string,
+    totalCost: bigint | string,
     txHash: string,
   ) {
     this.logger.log(
-      `⚡ [Index] OnChainTradeExecuted: ID=${listingId}, Buyer=${buyer}, Units=${unitsBought.toString()}, Cost=${totalCost.toString()}, Tx: ${txHash}`,
+      `[Index] OnChainTradeExecuted: ID=${listingId}, Buyer=${buyer}, Units=${BigInt(unitsBought).toString()}, Cost=${BigInt(totalCost).toString()}, Tx: ${txHash}`,
     );
 
     try {
@@ -138,11 +145,11 @@ export class MarketplaceHandler {
       await this.tradeService.syncOnChainTrade(listingId, buyerProfile, txHash);
 
       this.logger.log(
-        `✅ On-chain trade fulfillment successfully synchronized via indexer for listing ${listingId}`,
+        `On-chain trade fulfillment successfully synchronized via indexer for listing ${listingId}`,
       );
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.logger.error(
-        `❌ Failed to sync OnChainTradeExecuted for listing ${listingId}: ${error.message}`,
+        `Failed to sync OnChainTradeExecuted for listing ${listingId}: ${this.formatError(error)}`,
       );
       throw error;
     }

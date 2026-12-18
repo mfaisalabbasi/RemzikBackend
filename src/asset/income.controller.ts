@@ -5,14 +5,27 @@ import {
   Get,
   Param,
   UseGuards,
-  Request,
+  Req,
   Headers,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Request } from 'express';
 import { IncomeService } from './income.service';
 import { CreateIncomeDto } from './dto/create-income.dto';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
+import { RolesGuard } from 'src/auth/guards/roles.guard';
+import { Roles } from 'src/auth/decorators/roles.decorator';
+import { UserRole } from 'src/user/enums/user-role.enum';
 
+interface AuthenticatedRequest extends Request {
+  user?: {
+    userId?: string;
+    sub?: string;
+    id?: string;
+  };
+}
+
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('assets/income')
 export class IncomeController {
   constructor(private readonly incomeService: IncomeService) {}
@@ -25,18 +38,18 @@ export class IncomeController {
     return typeof raw === 'string' ? raw.trim() || undefined : undefined;
   }
 
-  private extractUserId(req: any): string {
-    const id = req.user?.userId || req.user?.id;
+  private extractUserId(req: AuthenticatedRequest): string {
+    const id = req.user?.userId || req.user?.sub || req.user?.id;
     if (!id) {
       throw new UnauthorizedException('Authenticated user ID not found.');
     }
     return String(id);
   }
 
-  @UseGuards(JwtAuthGuard)
   @Post('report')
+  @Roles(UserRole.PARTNER, UserRole.ADMIN)
   async submitReport(
-    @Request() req,
+    @Req() req: AuthenticatedRequest,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Body() dto: CreateIncomeDto,
   ) {
@@ -48,10 +61,10 @@ export class IncomeController {
     );
   }
 
-  @UseGuards(JwtAuthGuard)
   @Get(':assetId/history')
+  @Roles(UserRole.PARTNER, UserRole.ADMIN)
   async getHistory(
-    @Request() req,
+    @Req() req: AuthenticatedRequest,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Param('assetId') assetId: string,
   ) {

@@ -11,7 +11,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
-import { Response } from 'express';
+import type { Response } from 'express';
 import * as bcrypt from 'bcrypt';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
@@ -33,22 +33,60 @@ import { WalletService } from '../wallet/wallet.service';
 import { WalletProvisionService } from '../auth/wallet-provision.service';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
 
+interface KycUploadFiles {
+  idDocument?: Express.Multer.File[];
+  addressProof?: Express.Multer.File[];
+}
+
+export interface AuthUserPayload {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  role: UserRole;
+  walletAddress?: string;
+  isVerified?: boolean;
+}
+
+export interface AuthResponse {
+  accessToken: string;
+  message: string;
+  user: AuthUserPayload;
+}
+
+export interface SyncWalletResponse {
+  message: string;
+  walletAddress: string;
+  privyUserId?: string;
+}
+
 @Injectable()
 export class UserService {
   private readonly logger = new Logger(UserService.name);
 
   constructor(
-    @InjectRepository(User) private userRepo: Repository<User>,
-    private jwtService: JwtService,
-    private dataSource: DataSource,
-    private partnerService: PartnerService,
-    private investorService: InvestorService,
-    private storageService: StorageService,
-    private notificationOrchestrator: NotificationOrchestrator,
-    private walletService: WalletService,
+    @InjectRepository(User) private readonly userRepo: Repository<User>,
+    private readonly jwtService: JwtService,
+    private readonly dataSource: DataSource,
+    private readonly partnerService: PartnerService,
+    private readonly investorService: InvestorService,
+    private readonly storageService: StorageService,
+    private readonly notificationOrchestrator: NotificationOrchestrator,
+    private readonly walletService: WalletService,
     @Inject(forwardRef(() => WalletProvisionService))
     private readonly walletProvisionService: WalletProvisionService,
   ) {}
+
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  private extractPgErrorCode(err: unknown): string | undefined {
+    if (typeof err === 'object' && err !== null && 'code' in err) {
+      return String((err as { code?: unknown }).code ?? '');
+    }
+    return undefined;
+  }
 
   private buildAuthToken(user: User): string {
     return this.jwtService.sign({
@@ -72,18 +110,18 @@ export class UserService {
   private async provisionPrivyWalletSafe(userId: string): Promise<void> {
     try {
       await this.walletProvisionService.provisionMobileWallet(userId);
-    } catch (err) {
+    } catch (err: unknown) {
       this.logger.warn(
-        `[WalletProvision] Deferred/failed during auth for user ${userId}: ${err instanceof Error ? err.message : err}`,
+        `[WalletProvision] Deferred/failed during auth for user ${userId}: ${this.formatError(err)}`,
       );
     }
   }
 
   async registerWithKyc(
     dto: RegisterWithKycDto,
-    files: any,
+    files: KycUploadFiles,
     res: Response,
-  ): Promise<any> {
+  ): Promise<AuthResponse> {
     const email = dto.email.trim().toLowerCase();
     const phone = dto.phone.trim();
 
@@ -114,8 +152,8 @@ export class UserService {
           'kyc/address',
         );
       }
-    } catch (error) {
-      console.error('S3 Upload Failed:', error);
+    } catch (error: unknown) {
+      this.logger.error(`S3 Upload Failed: ${this.formatError(error)}`);
       throw new InternalServerErrorException('Failed to upload KYC documents.');
     }
 
@@ -123,14 +161,14 @@ export class UserService {
     let savedUserId: string | null = null;
 
     try {
-      const result = await this.dataSource.transaction(
+      const result: AuthResponse = await this.dataSource.transaction(
         async (manager: EntityManager) => {
           const user = manager.create(User, {
             email,
             name: dto.name.trim(),
             phone,
             password: hashedPassword,
-            role: (dto.role as UserRole) ?? UserRole.INVESTOR,
+            role: dto.role ?? UserRole.INVESTOR,
           });
           const savedUser = await manager.save(user);
           savedUserId = savedUser.id;
@@ -150,8 +188,8 @@ export class UserService {
           const kyc = new KycProfile();
           kyc.fullName = dto.fullName;
           kyc.dob = dto.dob;
-          kyc.idDocumentUrl = idDocumentUrl!;
-          kyc.addressProofUrl = addressProofUrl!;
+          kyc.idDocumentUrl = idDocumentUrl ?? '';
+          kyc.addressProofUrl = addressProofUrl ?? '';
           kyc.status = KycStatus.PENDING;
           kyc.user = savedUser;
 
@@ -197,20 +235,26 @@ export class UserService {
               timestamp: new Date(),
             },
           );
-        } catch (err) {
-          this.logger.error(`Failed to send registration notification: ${err}`);
+        } catch (err: unknown) {
+          this.logger.error(
+            `Failed to send registration notification: ${this.formatError(err)}`,
+          );
         }
       }
 
       return result;
-    } catch (error: any) {
-      console.error('Transaction Failed, cleaning up storage...');
+    } catch (error: unknown) {
+      this.logger.error(
+        `Transaction Failed, cleaning up storage: ${this.formatError(error)}`,
+      );
 
       const cleanupTasks: Promise<void>[] = [];
-      if (idDocumentUrl)
+      if (idDocumentUrl) {
         cleanupTasks.push(this.storageService.deleteFile(idDocumentUrl));
-      if (addressProofUrl)
+      }
+      if (addressProofUrl) {
         cleanupTasks.push(this.storageService.deleteFile(addressProofUrl));
+      }
 
       await Promise.all(cleanupTasks);
 
@@ -220,7 +264,7 @@ export class UserService {
       ) {
         throw error;
       }
-      if (error?.code === '23505') {
+      if (this.extractPgErrorCode(error) === '23505') {
         throw new ConflictException('Email or Phone number already exists');
       }
       throw new InternalServerErrorException(
@@ -246,7 +290,7 @@ export class UserService {
     return user;
   }
 
-  async register(dto: CreateUserDto, res: Response): Promise<any> {
+  async register(dto: CreateUserDto, res: Response): Promise<AuthResponse> {
     const email = dto.email.trim().toLowerCase();
     const phone = dto.phone.trim();
 
@@ -271,7 +315,7 @@ export class UserService {
           name: dto.name.trim(),
           phone,
           password: hashedPassword,
-          role: (dto.role as UserRole) ?? UserRole.INVESTOR,
+          role: dto.role ?? UserRole.INVESTOR,
         });
         const saved = await manager.save(user);
 
@@ -308,8 +352,10 @@ export class UserService {
             timestamp: new Date(),
           },
         );
-      } catch (err) {
-        this.logger.error(`Failed to send registration notification: ${err}`);
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send registration notification: ${this.formatError(err)}`,
+        );
       }
 
       return {
@@ -325,22 +371,22 @@ export class UserService {
             refreshedUser?.walletAddress ?? savedUser.walletAddress,
         },
       };
-    } catch (error: any) {
+    } catch (error: unknown) {
       if (
         error instanceof BadRequestException ||
         error instanceof ConflictException
       ) {
         throw error;
       }
-      if (error?.code === '23505') {
+      if (this.extractPgErrorCode(error) === '23505') {
         throw new ConflictException('Email or Phone number already exists');
       }
       throw new InternalServerErrorException('Registration failed.');
     }
   }
 
-  async getMe(userId: string) {
-    return await this.userRepo.findOne({
+  async getMe(userId: string): Promise<User | null> {
+    return this.userRepo.findOne({
       where: { id: userId },
       relations: ['kyc'],
     });
@@ -350,7 +396,7 @@ export class UserService {
     userId: string,
     walletAddress: string,
     privyUserId?: string,
-  ): Promise<any> {
+  ): Promise<SyncWalletResponse> {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new UnauthorizedException('User profile no longer exists');
@@ -408,8 +454,10 @@ export class UserService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send wallet link notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send wallet link notification: ${this.formatError(err)}`,
+      );
     }
 
     return {
@@ -420,7 +468,10 @@ export class UserService {
     };
   }
 
-  async updateFcmToken(userId: string, fcmToken: string): Promise<any> {
+  async updateFcmToken(
+    userId: string,
+    fcmToken: string,
+  ): Promise<{ message: string }> {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) {
       throw new UnauthorizedException('User profile no longer exists');
@@ -434,7 +485,10 @@ export class UserService {
     };
   }
 
-  async changePassword(userId: string, dto: ChangePasswordDto): Promise<any> {
+  async changePassword(
+    userId: string,
+    dto: ChangePasswordDto,
+  ): Promise<{ success: boolean; message: string }> {
     if (!userId) {
       throw new UnauthorizedException('Authenticated user not found.');
     }
@@ -468,8 +522,10 @@ export class UserService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send password change notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send password change notification: ${this.formatError(err)}`,
+      );
     }
 
     return {
@@ -478,7 +534,9 @@ export class UserService {
     };
   }
 
-  async forgotPassword(email: string): Promise<any> {
+  async forgotPassword(
+    email: string,
+  ): Promise<{ success: boolean; message: string }> {
     const formattedEmail = email.trim().toLowerCase();
     const user = await this.userRepo.findOne({
       where: { email: formattedEmail },
@@ -510,16 +568,19 @@ export class UserService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send reset code notification: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send reset code notification: ${this.formatError(err)}`,
+      );
     }
 
     if (process.env.SMTP_USER && process.env.SMTP_PASS) {
       try {
+        const port = Number(process.env.SMTP_PORT) || 465;
         const transporter = nodemailer.createTransport({
           host: process.env.SMTP_HOST || 'smtp.gmail.com',
-          port: Number(process.env.SMTP_PORT) || 465,
-          secure: true,
+          port,
+          secure: port === 465,
           auth: {
             user: process.env.SMTP_USER,
             pass: process.env.SMTP_PASS,
@@ -543,8 +604,10 @@ export class UserService {
           `,
         });
         this.logger.log(`Password reset email dispatched to ${user.email}`);
-      } catch (mailErr) {
-        this.logger.error(`Failed to dispatch SMTP email: ${mailErr}`);
+      } catch (mailErr: unknown) {
+        this.logger.error(
+          `Failed to dispatch SMTP email: ${this.formatError(mailErr)}`,
+        );
       }
     } else if (process.env.NODE_ENV !== 'production') {
       this.logger.warn(
@@ -562,7 +625,7 @@ export class UserService {
     email: string,
     token: string,
     newPassword: string,
-  ): Promise<any> {
+  ): Promise<{ success: boolean; message: string }> {
     const formattedEmail = email.trim().toLowerCase();
     const hashedToken = createHash('sha256').update(token.trim()).digest('hex');
 
@@ -606,8 +669,10 @@ export class UserService {
           timestamp: new Date(),
         },
       );
-    } catch (err) {
-      this.logger.error(`Failed to send reset confirmation: ${err}`);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Failed to send reset confirmation: ${this.formatError(err)}`,
+      );
     }
 
     return {

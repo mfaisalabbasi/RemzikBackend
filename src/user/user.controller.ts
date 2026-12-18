@@ -17,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
-import type { Response, Request } from 'express';
+import type { Response, Request as ExpressRequest } from 'express';
 import { ethers } from 'ethers';
 import { UserService } from './user.service';
 import { WalletProvisionService } from '../auth/wallet-provision.service';
@@ -30,6 +30,13 @@ import { UpdateFcmTokenDto } from './dto/update-fcm-token.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 
+interface AuthenticatedRequest extends ExpressRequest {
+  user?: {
+    userId?: string;
+    sub?: string;
+  };
+}
+
 @Controller('users')
 export class UserController {
   constructor(
@@ -37,6 +44,14 @@ export class UserController {
     @Inject(forwardRef(() => WalletProvisionService))
     private readonly walletProvisionService: WalletProvisionService,
   ) {}
+
+  private resolveUserId(req: AuthenticatedRequest): string {
+    const userId = req.user?.userId || req.user?.sub;
+    if (!userId) {
+      throw new UnauthorizedException('Authenticated user not found.');
+    }
+    return userId;
+  }
 
   @Post('signup')
   register(
@@ -75,12 +90,9 @@ export class UserController {
   @Post('sync-wallet')
   async syncWallet(
     @Body() dto: SyncWalletDto,
-    @Req() req: Request & { user?: any },
+    @Req() req: AuthenticatedRequest,
   ) {
-    const userId = req.user?.userId || req.user?.sub;
-    if (!userId) {
-      throw new UnauthorizedException('Authenticated user not found.');
-    }
+    const userId = this.resolveUserId(req);
     if (!dto?.walletAddress || !ethers.isAddress(dto.walletAddress)) {
       throw new BadRequestException('Invalid wallet address.');
     }
@@ -105,12 +117,9 @@ export class UserController {
   @Post('fcm-token')
   async updateFcmToken(
     @Body() dto: UpdateFcmTokenDto,
-    @Req() req: Request & { user?: any },
+    @Req() req: AuthenticatedRequest,
   ) {
-    const userId = req.user?.userId || req.user?.sub;
-    if (!userId) {
-      throw new UnauthorizedException('Authenticated user not found.');
-    }
+    const userId = this.resolveUserId(req);
     return this.userService.updateFcmToken(userId, dto.fcmToken);
   }
 
@@ -118,12 +127,9 @@ export class UserController {
   @Patch('change-password')
   async changePassword(
     @Body() dto: ChangePasswordDto,
-    @Req() req: Request & { user?: any },
+    @Req() req: AuthenticatedRequest,
   ) {
-    const userId = req.user?.userId || req.user?.sub;
-    if (!userId) {
-      throw new UnauthorizedException('Authenticated user not found.');
-    }
+    const userId = this.resolveUserId(req);
     return this.userService.changePassword(userId, dto);
   }
 

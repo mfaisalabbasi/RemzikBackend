@@ -10,9 +10,7 @@ import { ethers } from 'ethers';
 export class IndexerService implements OnModuleInit {
   private readonly logger = new Logger(IndexerService.name);
   private isRunning = false;
-  private provider: ethers.JsonRpcProvider;
-
-  // 🛡️ Safe block chunk size to prevent RPC "range too large" errors on public nodes
+  private readonly provider: ethers.JsonRpcProvider;
   private readonly MAX_BLOCK_RANGE = 2000;
 
   constructor(
@@ -23,24 +21,32 @@ export class IndexerService implements OnModuleInit {
     this.provider = this.blockchainService.getProvider();
   }
 
-  async onModuleInit() {
-    this.startListening();
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  onModuleInit() {
+    if (process.env.ENABLE_INDEXER === 'false') {
+      this.logger.warn('IndexerService paused via ENABLE_INDEXER=false');
+      return;
+    }
+
+    void this.startListening();
   }
 
   private async startListening() {
     this.isRunning = true;
-    this.logger.log('🚀 Remzik Background Indexer Service Started.');
+    this.logger.log('Remzik Background Indexer Service Started.');
 
     while (this.isRunning) {
       try {
         await this.pollNewBlocks();
-      } catch (error: any) {
+      } catch (error: unknown) {
         this.logger.error(
-          `Error in indexer polling loop: ${error.message}`,
-          error.stack,
+          `Error in indexer polling loop: ${this.formatError(error)}`,
         );
       }
-      // Poll interval (checks for new blocks every 6 seconds)
+
       await new Promise((resolve) => setTimeout(resolve, 6000));
     }
   }
@@ -56,24 +62,21 @@ export class IndexerService implements OnModuleInit {
     });
     const lastLog = lastLogs.length > 0 ? lastLogs[0] : null;
 
-    // 🛡️ Ensure startBlock is never negative or invalid
     const calculatedStart = lastLog
       ? Number(lastLog.blockNumber) + 1
       : Number(process.env.START_BLOCK || latestBlock - 50);
 
     const startBlock = Math.max(
       0,
-      isNaN(calculatedStart) ? 0 : calculatedStart,
+      Number.isNaN(calculatedStart) ? 0 : calculatedStart,
     );
 
     if (startBlock > latestBlock) {
-      return; // Fully up to date with the chain
+      return;
     }
 
-    // Prevent massive batch queries by capping `toBlock` based on MAX_BLOCK_RANGE
     const toBlock = Math.min(latestBlock, startBlock + this.MAX_BLOCK_RANGE);
 
-    // 🛡️ Track core system contracts and active product tranches dynamically
     const registryAddress = this.blockchainService.getRegistryAddress();
     const factoryAddress = this.blockchainService.getFactoryAddress();
     const marketplaceAddress = this.blockchainService.getMarketplaceAddress?.();
@@ -84,7 +87,6 @@ export class IndexerService implements OnModuleInit {
       select: ['tokenAddress', 'treasuryAddress', 'governanceAddress'],
     });
 
-    // Build lookup dictionary and tracked address array for efficient RPC filtering
     const contractLabels: Record<string, string> = {};
     const trackedAddresses: string[] = [];
 
@@ -109,18 +111,16 @@ export class IndexerService implements OnModuleInit {
       trackAddress(p.governanceAddress, 'PropertyGovernance');
     });
 
-    // Fetch logs filtered strictly to Remzik protocol contracts to protect node performance
     const logs =
       trackedAddresses.length > 0
         ? await this.provider.getLogs({
             fromBlock: startBlock,
-            toBlock: toBlock,
+            toBlock,
             address: trackedAddresses,
           })
         : [];
 
     for (const log of logs) {
-      // 🛡️ Optimized Idempotency Check using first-class columns (`txHash` + `logIndex`)
       const alreadyProcessed = await eventRepo.findOne({
         where: {
           txHash: log.transactionHash,
@@ -129,7 +129,6 @@ export class IndexerService implements OnModuleInit {
       });
       if (alreadyProcessed) continue;
 
-      // Route event to handler and capture the dynamic event name string returned from router
       const routedEventName: string = await this.indexerRouter.routeEvent(
         log.address,
         [...log.topics],
@@ -138,15 +137,13 @@ export class IndexerService implements OnModuleInit {
         log.blockNumber,
       );
 
-      console.log(
-        `Processing log------------: ${routedEventName} from ${log.address} at block ${log.blockNumber}`,
+      this.logger.log(
+        `Processing log: ${routedEventName} from ${log.address} at block ${log.blockNumber}`,
       );
 
-      // Resolve exact contract name or gracefully default
       const matchedContractName =
         contractLabels[log.address.toLowerCase()] || 'SmartContract';
 
-      // Save processed log checkpoint with first-class `logIndex` column and clean event metadata
       await eventRepo.save({
         txHash: log.transactionHash,
         eventName: routedEventName,
@@ -155,17 +152,16 @@ export class IndexerService implements OnModuleInit {
         logIndex: log.index,
         eventData: {
           contractName: matchedContractName,
-          topics: log.topics,
+          topics: [...log.topics],
           data: log.data,
           address: log.address,
         },
       });
     }
 
-    // If there are still blocks left to catch up, log progress or loop immediately
     if (toBlock < latestBlock) {
       this.logger.log(
-        `🔄 Catching up blocks: processed up to ${toBlock}/${latestBlock}`,
+        `Catching up blocks: processed up to ${toBlock}/${latestBlock}`,
       );
     }
   }

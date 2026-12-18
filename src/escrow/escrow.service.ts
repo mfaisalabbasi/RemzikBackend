@@ -14,6 +14,14 @@ import { LedgerSource } from 'src/ledger/enums/ledger-source.enum';
 import { AuditService } from 'src/audit/audit.service';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
 
+export interface CreateEscrowInput {
+  tradeId: string;
+  buyerId: string;
+  sellerId: string;
+  amount: number;
+  lockDays?: number;
+}
+
 @Injectable()
 export class EscrowService {
   constructor(
@@ -25,35 +33,22 @@ export class EscrowService {
     private readonly dataSource: DataSource,
   ) {}
 
-  /**
-   * LOCK FUNDS: The start of a trade.
-   * Buyer's money is moved to a 'Frozen' state.
-   */
   async createEscrow(
-    data: {
-      tradeId: string;
-      buyerId: string;
-      sellerId: string;
-      amount: number;
-      lockDays?: number;
-    },
+    data: CreateEscrowInput,
     manager?: EntityManager,
-  ) {
-    const work = async (em: EntityManager) => {
+  ): Promise<Escrow> {
+    const work = async (em: EntityManager): Promise<Escrow> => {
       const releaseAt = new Date();
       releaseAt.setDate(releaseAt.getDate() + (data.lockDays || 1));
 
-      // 1. Create Record
       const escrow = em.create(Escrow, {
         ...data,
         releaseAt,
         status: EscrowStatus.LOCKED,
       });
 
-      // 2. Lock Wallet Funds (Moves Available -> Locked)
       await this.walletService.lockFunds(data.buyerId, data.amount, em);
 
-      // 3. Record Ledger
       await this.ledgerService.record(
         {
           userId: data.buyerId,
@@ -68,7 +63,6 @@ export class EscrowService {
 
       const saved = await em.save(escrow);
 
-      // 4. Audit
       await this.auditService.log(
         {
           adminId: data.buyerId,
@@ -85,12 +79,11 @@ export class EscrowService {
     return manager ? work(manager) : this.dataSource.transaction(work);
   }
 
-  /**
-   * RELEASE: The "Happy Path" resolution.
-   * Money moves from Buyer's Locked state to Seller's Available state.
-   */
-  async releaseEscrow(escrowId: string, manager?: EntityManager) {
-    const work = async (em: EntityManager) => {
+  async releaseEscrow(
+    escrowId: string,
+    manager?: EntityManager,
+  ): Promise<Escrow> {
+    const work = async (em: EntityManager): Promise<Escrow> => {
       const repo = em.getRepository(Escrow);
       const escrow = await repo.findOne({ where: { id: escrowId } });
 
@@ -99,11 +92,9 @@ export class EscrowService {
         throw new BadRequestException(`Cannot release from ${escrow.status}`);
       }
 
-      // 1. Update Status
       escrow.status = EscrowStatus.RELEASED;
       await em.save(escrow);
 
-      // 2. Finalize Transfer: Buyer Locked -> Seller Available
       await this.walletService.transferLockedToAvailable(
         escrow.buyerId,
         escrow.sellerId,
@@ -111,7 +102,6 @@ export class EscrowService {
         em,
       );
 
-      // 3. Ledger Entries
       await this.ledgerService.record(
         {
           userId: escrow.sellerId,
@@ -124,7 +114,6 @@ export class EscrowService {
         em,
       );
 
-      // 4. Audit
       await this.auditService.log(
         {
           adminId: 'SYSTEM',
@@ -141,21 +130,20 @@ export class EscrowService {
     return manager ? work(manager) : this.dataSource.transaction(work);
   }
 
-  /**
-   * DISPUTE: Triggered by DisputeService.
-   * Just flips the status to prevent accidental auto-release.
-   */
-  async disputeEscrow(tradeId: string, manager?: EntityManager) {
+  async disputeEscrow(
+    tradeId: string,
+    manager?: EntityManager,
+  ): Promise<Escrow> {
     const repo = manager ? manager.getRepository(Escrow) : this.escrowRepo;
     const escrow = await repo.findOne({ where: { tradeId } });
 
     if (!escrow) throw new NotFoundException('Escrow not found for trade');
 
     escrow.status = EscrowStatus.DISPUTED;
-    return await repo.save(escrow);
+    return repo.save(escrow);
   }
 
-  async getReadyToRelease() {
+  async getReadyToRelease(): Promise<Escrow[]> {
     return this.escrowRepo
       .createQueryBuilder('escrow')
       .where('escrow.status = :status', { status: EscrowStatus.LOCKED })
@@ -163,11 +151,11 @@ export class EscrowService {
       .getMany();
   }
 
-  /**
-   * RESOLVE FOR SELLER: Release funds to seller by Trade ID.
-   */
-  async releaseEscrowByTradeId(tradeId: string, manager?: EntityManager) {
-    const work = async (em: EntityManager) => {
+  async releaseEscrowByTradeId(
+    tradeId: string,
+    manager?: EntityManager,
+  ): Promise<Escrow> {
+    const work = async (em: EntityManager): Promise<Escrow> => {
       const repo = em.getRepository(Escrow);
       const escrow = await repo.findOne({ where: { tradeId } });
 
@@ -210,24 +198,21 @@ export class EscrowService {
     return manager ? work(manager) : this.dataSource.transaction(work);
   }
 
-  /**
-   * RESOLVE FOR BUYER: Refund/Unlock buyer's funds by Trade ID.
-   */
-  async refundEscrowByTradeId(tradeId: string, manager?: EntityManager) {
-    const work = async (em: EntityManager) => {
+  async refundEscrowByTradeId(
+    tradeId: string,
+    manager?: EntityManager,
+  ): Promise<Escrow> {
+    const work = async (em: EntityManager): Promise<Escrow> => {
       const repo = em.getRepository(Escrow);
       const escrow = await repo.findOne({ where: { tradeId } });
 
       if (!escrow) throw new NotFoundException('Escrow record not found');
 
-      // 1. Update Status
       escrow.status = EscrowStatus.REFUNDED;
       await em.save(escrow);
 
-      // 2. Financial: Unlock Buyer's Funds (Locked -> Available)
       await this.walletService.unlockFunds(escrow.buyerId, escrow.amount, em);
 
-      // 3. Record Ledger for Buyer using your existing REFUND type
       await this.ledgerService.record(
         {
           userId: escrow.buyerId,
@@ -246,11 +231,11 @@ export class EscrowService {
     return manager ? work(manager) : this.dataSource.transaction(work);
   }
 
-  /**
-   * COMPLIANCE FREEZE: Indefinite lock for legal/AML review.
-   */
-  async freezeEscrow(tradeId: string, manager?: EntityManager) {
-    const work = async (em: EntityManager) => {
+  async freezeEscrow(
+    tradeId: string,
+    manager?: EntityManager,
+  ): Promise<Escrow> {
+    const work = async (em: EntityManager): Promise<Escrow> => {
       const repo = em.getRepository(Escrow);
       const escrow = await repo.findOne({ where: { tradeId } });
 
@@ -268,7 +253,7 @@ export class EscrowService {
         em,
       );
 
-      return await em.save(escrow);
+      return repo.save(escrow);
     };
 
     return manager ? work(manager) : this.dataSource.transaction(work);

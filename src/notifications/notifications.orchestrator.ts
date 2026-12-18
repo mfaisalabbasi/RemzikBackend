@@ -2,10 +2,22 @@ import { Injectable, Logger } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
 import { NotificationsGateway } from './notifications.gateway';
 import { NotificationType } from './enums/notification-type.enum';
-import { FirebaseProvider } from './firebase.provider'; // 👈 1. Import Firebase Provider
+import { FirebaseProvider } from './firebase.provider';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { User } from 'src/user/user.entity'; // 👈 2. Import User Entity (adjust path if needed)
+import { User } from 'src/user/user.entity';
+
+interface NotificationEventData {
+  title?: string;
+  message?: string;
+  actionUrl?: string;
+  type?: NotificationType;
+  amount?: number | string;
+  asset?: string;
+  reason?: string;
+  status?: string;
+  [key: string]: unknown;
+}
 
 @Injectable()
 export class NotificationOrchestrator {
@@ -14,11 +26,19 @@ export class NotificationOrchestrator {
   constructor(
     private readonly service: NotificationsService,
     private readonly gateway: NotificationsGateway,
-    private readonly firebaseProvider: FirebaseProvider, // 👈 3. Inject Firebase provider
-    @InjectRepository(User) private readonly userRepo: Repository<User>, // 👈 4. Inject User repository for FCM token lookup
+    private readonly firebaseProvider: FirebaseProvider,
+    @InjectRepository(User) private readonly userRepo: Repository<User>,
   ) {}
 
-  async buildAndSave(userId: string, eventName: string, data: any) {
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  async buildAndSave(
+    userId: string,
+    eventName: string,
+    data: NotificationEventData,
+  ) {
     let config = {
       title: 'Update',
       message: data?.message || 'You have a new notification.',
@@ -26,9 +46,6 @@ export class NotificationOrchestrator {
       type: NotificationType.INFO,
     };
 
-    // ---------------------------------------------------------
-    // 1. INVESTMENTS & FUNDING
-    // ---------------------------------------------------------
     if (eventName === 'investment.created') {
       config = {
         title: 'Investment Confirmed!',
@@ -59,16 +76,11 @@ export class NotificationOrchestrator {
     } else if (eventName === 'investment.failed') {
       config = {
         title: 'Investment Failed',
-        message: data.message || `Your investment could not be completed.`,
+        message: data.message || 'Your investment could not be completed.',
         actionUrl: data.actionUrl || '/investor/portfolio',
         type: NotificationType.ERROR,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 2. ASSETS & TOKENIZATION
-    // ---------------------------------------------------------
-    else if (eventName === 'asset.approved') {
+    } else if (eventName === 'asset.approved') {
       config = {
         title: 'Asset Approved!',
         message:
@@ -90,14 +102,14 @@ export class NotificationOrchestrator {
       config = {
         title: data.title || 'Asset Tokenized',
         message:
-          data.message || `Your asset tokens have been deployed on-chain.`,
+          data.message || 'Your asset tokens have been deployed on-chain.',
         actionUrl: data.actionUrl || '/partner/assets',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'asset.frozen') {
       config = {
         title: 'Asset Frozen',
-        message: data.message || `Your asset listing has been frozen.`,
+        message: data.message || 'Your asset listing has been frozen.',
         actionUrl: data.actionUrl || '/partner/assets',
         type: NotificationType.WARNING,
       };
@@ -107,21 +119,16 @@ export class NotificationOrchestrator {
     ) {
       config = {
         title: data.title || 'Asset Updated',
-        message: data.message || `Your asset details have been updated.`,
+        message: data.message || 'Your asset details have been updated.',
         actionUrl: data.actionUrl || '/partner/assets',
         type: NotificationType.INFO,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 3. DISPUTES & DISTRIBUTIONS
-    // ---------------------------------------------------------
-    else if (eventName === 'dispute.created') {
+    } else if (eventName === 'dispute.created') {
       config = {
         title: 'Dispute Case Opened',
         message:
           data.message ||
-          `Your dispute case has been logged successfully and is under review.`,
+          'Your dispute case has been logged successfully and is under review.',
         actionUrl: data.actionUrl || '/dashboard/disputes',
         type: NotificationType.WARNING,
       };
@@ -139,7 +146,7 @@ export class NotificationOrchestrator {
         title: 'Distribution Batch Submitted',
         message:
           data.message ||
-          `Your distribution batch has been created and is pending approval.`,
+          'Your distribution batch has been created and is pending approval.',
         actionUrl: data.actionUrl || '/partner/distribution',
         type: NotificationType.INFO,
       };
@@ -147,20 +154,15 @@ export class NotificationOrchestrator {
       config = {
         title: data.title || 'Yield Claimed',
         message:
-          data.message || `Your yield payout has been successfully claimed.`,
+          data.message || 'Your yield payout has been successfully claimed.',
         actionUrl: data.actionUrl || '/investor/distributions',
         type: NotificationType.SUCCESS,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 4. KYC, USER PROFILES & FREEZE STATES
-    // ---------------------------------------------------------
-    else if (eventName === 'kyc.submitted') {
+    } else if (eventName === 'kyc.submitted') {
       config = {
         title: 'KYC Submitted',
         message:
-          data.message || `Your verification documents are under review.`,
+          data.message || 'Your verification documents are under review.',
         actionUrl: data.actionUrl || '/dashboard/kyc',
         type: NotificationType.INFO,
       };
@@ -168,7 +170,7 @@ export class NotificationOrchestrator {
       config = {
         title: 'KYC Verified!',
         message:
-          data.message || `Your identity has been successfully verified.`,
+          data.message || 'Your identity has been successfully verified.',
         actionUrl: data.actionUrl || '/dashboard',
         type: NotificationType.SUCCESS,
       };
@@ -187,44 +189,39 @@ export class NotificationOrchestrator {
     ) {
       config = {
         title: data.title || 'Investor Account Updated',
-        message: data.message || `Your account settings were saved.`,
+        message: data.message || 'Your account settings were saved.',
         actionUrl: data.actionUrl || '/investor/portfolio',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'user.registered') {
       config = {
         title: data.title || 'Welcome!',
-        message: data.message || `Your account has been set up successfully.`,
+        message: data.message || 'Your account has been set up successfully.',
         actionUrl: data.actionUrl || '/dashboard',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'user.wallet_linked') {
       config = {
         title: 'Wallet Connected',
-        message: data.message || `Your wallet address has been linked.`,
+        message: data.message || 'Your wallet address has been linked.',
         actionUrl: data.actionUrl || '/dashboard',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'user.frozen') {
       config = {
         title: 'Account Suspended',
-        message: data.message || `Your account has been suspended.`,
+        message: data.message || 'Your account has been suspended.',
         actionUrl: data.actionUrl || '',
         type: NotificationType.ERROR,
       };
     } else if (eventName === 'user.unfrozen') {
       config = {
         title: 'Account Reactivated',
-        message: data.message || `Your account has been reactivated.`,
+        message: data.message || 'Your account has been reactivated.',
         actionUrl: data.actionUrl || '/dashboard',
         type: NotificationType.SUCCESS,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 5. OWNERSHIP & SECONDARY MARKETPLACE
-    // ---------------------------------------------------------
-    else if (
+    } else if (
       eventName === 'ownership.shares_added' ||
       eventName === 'ownership.units_added'
     ) {
@@ -232,14 +229,14 @@ export class NotificationOrchestrator {
         title: data.title || 'Portfolio Updated',
         message:
           data.message ||
-          `Your portfolio units have been updated successfully.`,
+          'Your portfolio units have been updated successfully.',
         actionUrl: data.actionUrl || '/investor/portfolio',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'ownership.units_removed') {
       config = {
-        title: data.title || 'Units Transferred',
-        message: data.message || `Portfolio units have been deducted.`,
+        title: 'Units Transferred',
+        message: data.message || 'Portfolio units have been deducted.',
         actionUrl: data.actionUrl || '/investor/portfolio',
         type: NotificationType.INFO,
       };
@@ -249,37 +246,32 @@ export class NotificationOrchestrator {
     ) {
       config = {
         title: data.title || 'Marketplace Listing Active',
-        message: data.message || `Your units are listed for sale.`,
+        message: data.message || 'Your units are listed for sale.',
         actionUrl: data.actionUrl || '/investor/secondary',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'listing.cancelled') {
       config = {
         title: 'Listing Cancelled',
-        message: data.message || `Your marketplace listing has been removed.`,
+        message: data.message || 'Your marketplace listing has been removed.',
         actionUrl: data.actionUrl || '/investor/secondary',
         type: NotificationType.INFO,
       };
     } else if (eventName === 'trade.intent_created') {
       config = {
         title: data.title || 'Trade Intent Initialized',
-        message: data.message || `Your secondary market trade intent is ready.`,
+        message: data.message || 'Your secondary market trade intent is ready.',
         actionUrl: data.actionUrl || '/investor/secondary',
         type: NotificationType.INFO,
       };
     } else if (eventName === 'trade.completed') {
       config = {
         title: data.title || 'Trade Completed Successfully!',
-        message: data.message || `Your marketplace transaction has settled.`,
+        message: data.message || 'Your marketplace transaction has settled.',
         actionUrl: data.actionUrl || '/investor/secondary',
         type: NotificationType.SUCCESS,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 6. PARTNERS
-    // ---------------------------------------------------------
-    else if (
+    } else if (
       eventName === 'partner.created' ||
       eventName === 'partner.docs_uploaded'
     ) {
@@ -287,7 +279,7 @@ export class NotificationOrchestrator {
         title: data.title || 'Partner Profile Under Review',
         message:
           data.message ||
-          `Your business submission is currently being reviewed.`,
+          'Your business submission is currently being reviewed.',
         actionUrl: data.actionUrl || '/partner/profile',
         type: NotificationType.INFO,
       };
@@ -295,43 +287,38 @@ export class NotificationOrchestrator {
       config = {
         title: 'Partner Account Approved!',
         message:
-          data.message || `Your company has been approved for asset issuance.`,
+          data.message || 'Your company has been approved for asset issuance.',
         actionUrl: data.actionUrl || '/partner',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'partner.rejected') {
       config = {
         title: 'Partner Application Rejected',
-        message: data.message || `Your application was not approved.`,
+        message: data.message || 'Your application was not approved.',
         actionUrl: data.actionUrl || '/partner/profile',
         type: NotificationType.ERROR,
       };
     } else if (eventName === 'partner.frozen') {
       config = {
         title: 'Partner Account Suspended',
-        message: data.message || `Your partner account has been suspended.`,
+        message: data.message || 'Your partner account has been suspended.',
         actionUrl: data.actionUrl || '',
         type: NotificationType.ERROR,
       };
     } else if (eventName === 'partner.unfrozen') {
       config = {
         title: 'Partner Account Reactivated',
-        message: data.message || `Your partner account has been reactivated.`,
+        message: data.message || 'Your partner account has been reactivated.',
         actionUrl: data.actionUrl || '/partner',
         type: NotificationType.SUCCESS,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 7. WALLET & RECOVERY
-    // ---------------------------------------------------------
-    else if (
+    } else if (
       eventName === 'recovery.created' ||
       eventName === 'recovery.submitted'
     ) {
       config = {
         title: data.title || 'Wallet Recovery Update',
-        message: data.message || `Your recovery request is being processed.`,
+        message: data.message || 'Your recovery request is being processed.',
         actionUrl: data.actionUrl || '/investor/profile',
         type: NotificationType.INFO,
       };
@@ -340,7 +327,7 @@ export class NotificationOrchestrator {
         title: 'Wallet Recovery Successful!',
         message:
           data.message ||
-          `Your wallet has been restored and assets transferred.`,
+          'Your wallet has been restored and assets transferred.',
         actionUrl: data.actionUrl || '/investor/portfolio',
         type: NotificationType.SUCCESS,
       };
@@ -348,14 +335,14 @@ export class NotificationOrchestrator {
       config = {
         title: 'Wallet Recovery Failed',
         message:
-          data.message || `Your recovery request could not be completed.`,
+          data.message || 'Your recovery request could not be completed.',
         actionUrl: data.actionUrl || '/investor/profile',
         type: NotificationType.ERROR,
       };
     } else if (eventName === 'wallet.topup') {
       config = {
         title: 'Wallet Funded',
-        message: data.message || `Demo funds added successfully.`,
+        message: data.message || 'Demo funds added successfully.',
         actionUrl: data.actionUrl || '/investor/wallet',
         type: NotificationType.SUCCESS,
       };
@@ -365,68 +352,53 @@ export class NotificationOrchestrator {
     ) {
       config = {
         title: data.title || 'Payout Update',
-        message: data.message || `Your withdrawal status has been updated.`,
+        message: data.message || 'Your withdrawal status has been updated.',
         actionUrl: data.actionUrl || '/investor/wallet',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'wallet.payout_failed') {
       config = {
         title: 'Payout Failed',
-        message: data.message || `Your payout request failed.`,
+        message: data.message || 'Your payout request failed.',
         actionUrl: data.actionUrl || '/investor/wallet',
         type: NotificationType.ERROR,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 8. GOVERNANCE
-    // ---------------------------------------------------------
-    else if (eventName === 'governance.proposal_created') {
+    } else if (eventName === 'governance.proposal_created') {
       config = {
         title: data.title || 'New Governance Proposal',
-        message: data.message || `A new proposal requires your review.`,
+        message: data.message || 'A new proposal requires your review.',
         actionUrl: data.actionUrl || '/partner/governance',
         type: NotificationType.INFO,
       };
     } else if (eventName === 'governance.proposal_executed') {
       config = {
         title: data.title || 'Proposal Executed',
-        message: data.message || `Governance proposal executed on-chain.`,
+        message: data.message || 'Governance proposal executed on-chain.',
         actionUrl: data.actionUrl || '/partner/governance',
         type: NotificationType.SUCCESS,
       };
     } else if (eventName === 'governance.liquidated') {
       config = {
         title: 'Asset Liquidated',
-        message: data.message || `Asset liquidation kill-switch triggered.`,
+        message: data.message || 'Asset liquidation kill-switch triggered.',
         actionUrl: data.actionUrl || '/partner/assets',
         type: NotificationType.ERROR,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 9. AUTHENTICATION (NO ACTION REDIRECT)
-    // ---------------------------------------------------------
-    else if (eventName === 'auth.login') {
+    } else if (eventName === 'auth.login') {
       config = {
         title: data.title || 'Session Started',
-        message: data.message || `New sign-in detected.`,
+        message: data.message || 'New sign-in detected.',
         actionUrl: data.actionUrl || '',
         type: NotificationType.INFO,
       };
     } else if (eventName === 'auth.wallet_provisioned') {
       config = {
         title: 'Wallet Ready',
-        message: data.message || `Your embedded wallet has been created.`,
+        message: data.message || 'Your embedded wallet has been created.',
         actionUrl: data.actionUrl || '',
         type: NotificationType.SUCCESS,
       };
-    }
-
-    // ---------------------------------------------------------
-    // 10. DYNAMIC FALLBACK
-    // ---------------------------------------------------------
-    else if (data?.title && data?.message) {
+    } else if (data?.title && data?.message) {
       config = {
         title: data.title,
         message: data.message,
@@ -435,13 +407,9 @@ export class NotificationOrchestrator {
       };
     }
 
-    // 1. Save to database
     const notification = await this.service.create({ userId, ...config });
-
-    // 2. Emit via WebSockets (For foreground active clients)
     this.gateway.sendNotification(userId, notification);
 
-    // 3. Push via Firebase Admin SDK (For background & killed states)
     try {
       const user = await this.userRepo.findOne({ where: { id: userId } });
       if (user && user.fcmToken) {
@@ -466,9 +434,9 @@ export class NotificationOrchestrator {
         });
         this.logger.debug(`FCM push sent successfully to user ${userId}`);
       }
-    } catch (error) {
+    } catch (error: unknown) {
       this.logger.error(
-        `Failed to send FCM push notification to user ${userId}: ${error}`,
+        `Failed to send FCM push notification to user ${userId}: ${this.formatError(error)}`,
       );
     }
 

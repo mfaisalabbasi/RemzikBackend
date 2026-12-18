@@ -4,6 +4,7 @@ import {
   Column,
   CreateDateColumn,
   UpdateDateColumn,
+  Index,
 } from 'typeorm';
 
 export enum IntentStatus {
@@ -15,53 +16,63 @@ export enum IntentStatus {
 }
 
 @Entity('transaction_intents')
+@Index(['txHash'], { unique: true, where: '"txHash" IS NOT NULL' })
 export class TransactionIntent {
   @PrimaryGeneratedColumn('uuid')
-  id: string;
+  id!: string;
 
+  @Index()
   @Column({ type: 'uuid' })
-  investmentId: string;
+  investmentId!: string;
 
   @Column({ type: 'varchar' })
-  userId: string;
+  userId!: string;
 
   @Column({ type: 'varchar' })
-  walletAddress: string;
+  walletAddress!: string;
 
   @Column({ type: 'int' })
-  chainId: number;
+  chainId!: number;
 
   @Column({ type: 'varchar' })
-  targetContract: string;
+  targetContract!: string;
 
   @Column({ type: 'text' })
-  encodedCalldata: string;
+  encodedCalldata!: string;
 
   @Column({ type: 'varchar' })
-  valueWei: string;
+  valueWei!: string;
 
-  @Column({ type: 'decimal', precision: 18, scale: 2 })
-  expectedAmount: number;
+  @Column({
+    type: 'decimal',
+    precision: 18,
+    scale: 2,
+    transformer: {
+      to: (value: number) => value,
+      from: (value: string) => parseFloat(value),
+    },
+  })
+  expectedAmount!: number;
 
   @Column({ type: 'varchar' })
-  expectedToken: string;
+  expectedToken!: string;
 
   @Column({
     type: 'enum',
     enum: IntentStatus,
     default: IntentStatus.AWAITING_SIGNATURE,
   })
-  status: IntentStatus;
+  status!: IntentStatus;
 
   @Column({ type: 'varchar', nullable: true })
-  txHash: string;
+  txHash?: string | null;
 
   @Column({ type: 'timestamp' })
-  expiresAt: Date;
+  expiresAt!: Date;
 
   @CreateDateColumn()
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn()
-  updatedAt: Date;
+  updatedAt!: Date;
 }

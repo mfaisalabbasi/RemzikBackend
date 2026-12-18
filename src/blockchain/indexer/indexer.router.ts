@@ -35,7 +35,6 @@ const MARKETPLACE_ABI = [
   'event OnChainTradeExecuted(string indexed listingId, address indexed buyer, uint256 unitsBought, uint256 totalCost)',
 ];
 
-// Exact YieldNotary.sol event signatures
 const YIELD_NOTARY_ABI = [
   'event YieldRecorded(bytes32 indexed batchId, address indexed property, uint256 amount, uint256 timestamp)',
   'event YieldBatchMerkleRecorded(bytes32 indexed batchId, address indexed property, bytes32 merkleRoot, uint256 totalAmount, uint256 timestamp)',
@@ -87,6 +86,10 @@ export class IndexerRouter {
     private readonly yieldHandler: YieldHandler,
   ) {}
 
+  private formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async routeEvent(
     contractAddress: string,
     topics: string[],
@@ -104,15 +107,15 @@ export class IndexerRouter {
         switch (identityParsed.name) {
           case 'IdentityUpdated':
             await this.identityHandler.handleIdentityUpdated(
-              identityParsed.args['investor'],
-              identityParsed.args['isVerified'],
+              String(identityParsed.args['investor']),
+              Boolean(identityParsed.args['isVerified']),
               txHash,
             );
             return 'IdentityUpdated';
           case 'IdentityFreezeToggled':
             await this.identityHandler.handleIdentityFreezeToggled(
-              identityParsed.args['investor'],
-              identityParsed.args['isFrozen'],
+              String(identityParsed.args['investor']),
+              Boolean(identityParsed.args['isFrozen']),
               txHash,
             );
             return 'IdentityFreezeToggled';
@@ -128,10 +131,10 @@ export class IndexerRouter {
         switch (assetParsed.name) {
           case 'AssetPodDeployed':
             await this.assetHandler.handleAssetPodDeployed(
-              assetParsed.args['tokenAddress'],
-              assetParsed.args['treasuryAddress'],
-              assetParsed.args['governanceAddress'],
-              assetParsed.args['name'],
+              String(assetParsed.args['tokenAddress']),
+              String(assetParsed.args['treasuryAddress']),
+              String(assetParsed.args['governanceAddress']),
+              String(assetParsed.args['name']),
               txHash,
             );
             return 'AssetPodDeployed';
@@ -147,10 +150,10 @@ export class IndexerRouter {
         switch (treasuryParsed.name) {
           case 'TokensReleased':
             await this.investmentHandler.handleEvent({
-              tokenAddress: treasuryParsed.args['token'],
+              tokenAddress: String(treasuryParsed.args['token']),
               treasuryAddress: contractAddress,
-              recipientWallet: treasuryParsed.args['recipient'],
-              amountUnits: treasuryParsed.args['amount'].toString(),
+              recipientWallet: String(treasuryParsed.args['recipient']),
+              amountUnits: String(treasuryParsed.args['amount']),
               txHash,
               blockNumber,
             });
@@ -169,19 +172,19 @@ export class IndexerRouter {
         switch (governanceParsed.name) {
           case 'ProposalCreated':
             await this.governanceHandler.handleProposalCreated({
-              proposalId: governanceParsed.args['proposalId'].toString(),
+              proposalId: String(governanceParsed.args['proposalId']),
               assetAddress: contractAddress,
-              description: governanceParsed.args['description'],
+              description: String(governanceParsed.args['description']),
               txHash,
               blockNumber,
             });
             return 'ProposalCreated';
           case 'Voted':
             await this.governanceHandler.handleVoted({
-              proposalId: governanceParsed.args['proposalId'].toString(),
-              voterWallet: governanceParsed.args['voter'],
-              support: governanceParsed.args['support'],
-              weight: governanceParsed.args['weight'].toString(),
+              proposalId: String(governanceParsed.args['proposalId']),
+              voterWallet: String(governanceParsed.args['voter']),
+              support: Boolean(governanceParsed.args['support']),
+              weight: String(governanceParsed.args['weight']),
               txHash,
             });
             return 'Voted';
@@ -201,34 +204,34 @@ export class IndexerRouter {
         switch (marketplaceParsed.name) {
           case 'ListingCreated':
             await this.marketplaceHandler.handleListingCreated(
-              marketplaceParsed.args['listingId'],
-              marketplaceParsed.args['seller'],
-              marketplaceParsed.args['token'],
-              marketplaceParsed.args['amount'],
+              String(marketplaceParsed.args['listingId']),
+              String(marketplaceParsed.args['seller']),
+              String(marketplaceParsed.args['token']),
+              marketplaceParsed.args['amount'] as string | bigint,
               txHash,
             );
             return 'ListingCreated';
           case 'ListingCancelled':
             await this.marketplaceHandler.handleListingCancelled(
-              marketplaceParsed.args['listingId'],
+              String(marketplaceParsed.args['listingId']),
               txHash,
             );
             return 'ListingCancelled';
           case 'TradeExecuted':
             await this.marketplaceHandler.handleTradeExecuted(
-              marketplaceParsed.args['listingId'],
-              marketplaceParsed.args['seller'],
-              marketplaceParsed.args['buyer'],
-              marketplaceParsed.args['price'],
+              String(marketplaceParsed.args['listingId']),
+              String(marketplaceParsed.args['seller']),
+              String(marketplaceParsed.args['buyer']),
+              marketplaceParsed.args['price'] as string | bigint,
               txHash,
             );
             return 'TradeExecuted';
           case 'OnChainTradeExecuted':
             await this.marketplaceHandler.handleOnChainTradeExecuted(
-              marketplaceParsed.args['listingId'],
-              marketplaceParsed.args['buyer'],
-              marketplaceParsed.args['unitsBought'],
-              marketplaceParsed.args['totalCost'],
+              String(marketplaceParsed.args['listingId']),
+              String(marketplaceParsed.args['buyer']),
+              marketplaceParsed.args['unitsBought'] as string | bigint,
+              marketplaceParsed.args['totalCost'] as string | bigint,
               txHash,
             );
             return 'OnChainTradeExecuted';
@@ -244,26 +247,26 @@ export class IndexerRouter {
         switch (yieldParsed.name) {
           case 'YieldRecorded':
             await this.yieldHandler.handleYieldRecorded({
-              batchId: yieldParsed.args['batchId'],
-              propertyAddress: yieldParsed.args['property'],
-              totalNetYield: yieldParsed.args['amount'].toString(),
+              batchId: String(yieldParsed.args['batchId']),
+              propertyAddress: String(yieldParsed.args['property']),
+              totalNetYield: String(yieldParsed.args['amount']),
               txHash,
             });
             return 'YieldRecorded';
           case 'YieldBatchMerkleRecorded':
             await this.yieldHandler.handleYieldBatchMerkleRecorded({
-              batchId: yieldParsed.args['batchId'],
-              propertyAddress: yieldParsed.args['property'],
-              merkleRoot: yieldParsed.args['merkleRoot'],
-              totalAmount: yieldParsed.args['totalAmount'].toString(),
+              batchId: String(yieldParsed.args['batchId']),
+              propertyAddress: String(yieldParsed.args['property']),
+              merkleRoot: String(yieldParsed.args['merkleRoot']),
+              totalAmount: String(yieldParsed.args['totalAmount']),
               txHash,
             });
             return 'YieldBatchMerkleRecorded';
           case 'YieldClaimed':
             await this.yieldHandler.handleYieldClaimed({
-              batchId: yieldParsed.args['batchId'],
-              account: yieldParsed.args['account'],
-              amount: yieldParsed.args['amount'].toString(),
+              batchId: String(yieldParsed.args['batchId']),
+              account: String(yieldParsed.args['account']),
+              amount: String(yieldParsed.args['amount']),
               txHash,
             });
             return 'YieldClaimed';
@@ -300,9 +303,9 @@ export class IndexerRouter {
           return fallbackParsed.name;
         }
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       this.logger.error(
-        `Failed to route event for tx ${txHash}: ${err.message}`,
+        `Failed to route event for tx ${txHash}: ${this.formatError(err)}`,
       );
     }
 
