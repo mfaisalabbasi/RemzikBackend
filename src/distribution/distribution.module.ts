@@ -22,9 +22,6 @@ import { OrganizationModule } from 'src/organization/organization.module';
   ],
   controllers: [DistributionController],
   providers: [DistributionService],
-  exports: [
-    DistributionService,
-    TypeOrmModule.forFeature([Distribution]), // 👈 exports repository if other modules need it directly
-  ],
+  exports: [DistributionService, TypeOrmModule.forFeature([Distribution])],
 })
 export class DistributionModule {}

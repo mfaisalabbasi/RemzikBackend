@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpException,
   HttpStatus,
   Inject,
@@ -71,6 +72,7 @@ export class InvestmentController {
   async create(
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateInvestmentDto,
+    @Headers('idempotency-key') idempotencyKeyHeader?: string,
   ) {
     if (dto.settlementMode === SettlementMode.ON_CHAIN) {
       throw new HttpException(
@@ -87,7 +89,12 @@ export class InvestmentController {
       );
     }
 
-    return this.investmentService.createInvestment(req.user.userId, dto);
+    const headerKey = idempotencyKeyHeader?.trim();
+
+    return this.investmentService.createInvestment(req.user.userId, {
+      ...dto,
+      transactionId: dto.transactionId || headerKey || '',
+    });
   }
 
   @Post('intent')
@@ -96,8 +103,15 @@ export class InvestmentController {
   async createIntent(
     @Req() req: AuthenticatedRequest,
     @Body() dto: CreateInvestmentIntentDto,
+    @Headers('idempotency-key') idempotencyKeyHeader?: string,
   ) {
-    return this.investmentService.createInvestmentIntent(req.user.userId, dto);
+    const idempotencyKey =
+      idempotencyKeyHeader?.trim() || dto.idempotencyKey?.trim() || undefined;
+
+    return this.investmentService.createInvestmentIntent(req.user.userId, {
+      ...dto,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    });
   }
 
   @Post(':id/submit-tx')
@@ -108,11 +122,15 @@ export class InvestmentController {
     @Param('id') investmentId: string,
     @Body() dto: SubmitTxDto,
   ) {
-    await this.investmentService.submitOnChainTransaction(
+    const submitted = await this.investmentService.submitOnChainTransaction(
       req.user.userId,
       investmentId,
       dto.txHash,
     );
+
+    if (submitted.status === InvestmentStatus.CONFIRMED) {
+      return submitted;
+    }
 
     return this.investmentService.verifyOnChainInvestment(
       investmentId,

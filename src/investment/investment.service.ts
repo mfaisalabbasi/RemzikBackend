@@ -127,6 +127,63 @@ export class InvestmentService implements OnModuleInit {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private isPgUniqueViolation(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e.code === '23505' || e.driverError?.code === '23505';
+  }
+
+  private buildIntentResponse(
+    investment: Investment,
+    product: InvestmentProduct | undefined,
+    idempotentReplay = false,
+  ) {
+    const chainId = Number(
+      investment.expectedChainId || this.getBlockchainChainId(),
+    );
+    const erc20Interface = new ethers.Interface([
+      'function approve(address spender, uint256 amount) returns (bool)',
+    ]);
+    const approvalData =
+      investment.expectedVaultAddress && investment.expectedStablecoinAmount
+        ? erc20Interface.encodeFunctionData('approve', [
+            investment.expectedVaultAddress,
+            BigInt(investment.expectedStablecoinAmount),
+          ])
+        : undefined;
+
+    return {
+      success: true,
+      investmentId: investment.id,
+      productId: product?.id || investment.productId || null,
+      status: investment.status,
+      idempotentReplay,
+      approvalPayload:
+        investment.expectedStablecoinAddress && approvalData
+          ? {
+              to: investment.expectedStablecoinAddress,
+              data: approvalData,
+              value: '0x0',
+              chainId,
+            }
+          : undefined,
+      txPayload:
+        investment.expectedVaultAddress && investment.expectedCalldata
+          ? {
+              to: investment.expectedVaultAddress,
+              data: investment.expectedCalldata,
+              value: '0x0',
+              chainId,
+            }
+          : undefined,
+      expectedWalletAddress: investment.expectedWalletAddress,
+      expectedStablecoinAddress: investment.expectedStablecoinAddress,
+      expectedStablecoinAmount: investment.expectedStablecoinAmount,
+      expectedTokenAmount: investment.expectedTokenAmount,
+      expiresAt: investment.intentExpiresAt,
+    };
+  }
+
   async onModuleInit(): Promise<void> {
     try {
       await this.investmentQueue.add(
@@ -363,6 +420,7 @@ export class InvestmentService implements OnModuleInit {
           status: InvestmentStatus.PENDING,
           settlementMode: SettlementMode.OFF_CHAIN,
           txHash: transactionId,
+          idempotencyKey: transactionId.slice(0, 128),
           expectedTokenAddress: targetProduct?.tokenAddress ?? undefined,
           expectedVaultAddress: targetProduct?.treasuryAddress ?? undefined,
         });
@@ -576,6 +634,10 @@ export class InvestmentService implements OnModuleInit {
       throw new BadRequestException('Asset ID and amount are required.');
     }
 
+    const idempotencyKey = dto.idempotencyKey?.trim()
+      ? dto.idempotencyKey.trim().slice(0, 128)
+      : null;
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -603,6 +665,32 @@ export class InvestmentService implements OnModuleInit {
         throw new BadRequestException(
           'Provided wallet address does not match your registered investor wallet.',
         );
+      }
+
+      if (idempotencyKey) {
+        const existingIntent = await queryRunner.manager.findOne(Investment, {
+          where: {
+            expectedWalletAddress: databaseWallet,
+            idempotencyKey,
+          },
+          relations: ['asset', 'asset.products', 'investor', 'investor.user'],
+        });
+
+        if (existingIntent) {
+          if (existingIntent.investor?.user?.id !== userId) {
+            throw new ConflictException(
+              'Idempotency key is already associated with another account.',
+            );
+          }
+
+          await queryRunner.rollbackTransaction();
+          const product = this.resolveTargetProduct(
+            existingIntent.asset,
+            existingIntent.expectedTokenAddress,
+            existingIntent.productId,
+          );
+          return this.buildIntentResponse(existingIntent, product, true);
+        }
       }
 
       const asset = (await queryRunner.manager.findOne(Asset, {
@@ -751,6 +839,7 @@ export class InvestmentService implements OnModuleInit {
         unitPriceAtPurchase: sharePrice,
         status: InvestmentStatus.PENDING,
         settlementMode: dto.settlementMode,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         walletAddress: databaseWallet,
         expectedWalletAddress: databaseWallet,
         expectedChainId: String(chainId),
@@ -793,40 +882,40 @@ export class InvestmentService implements OnModuleInit {
         );
       }
 
-      const erc20Interface = new ethers.Interface([
-        'function approve(address spender, uint256 amount) returns (bool)',
-      ]);
-
-      const approvalData = erc20Interface.encodeFunctionData('approve', [
-        treasuryAddress,
-        stablecoinAmount,
-      ]);
-
-      return {
-        success: true,
-        investmentId: savedInvestment.id,
-        productId: targetProduct?.id || null,
-        status: InvestmentStatus.PENDING,
-        approvalPayload: {
-          to: stablecoinAddress,
-          data: approvalData,
-          value: '0x0',
-          chainId,
-        },
-        txPayload: {
-          to: treasuryAddress,
-          data: encodedData,
-          value: '0x0',
-          chainId,
-        },
-        expectedWalletAddress: databaseWallet,
-        expectedStablecoinAddress: stablecoinAddress,
-        expectedStablecoinAmount: stablecoinAmount.toString(),
-        expectedTokenAmount: expectedTokenAmount.toString(),
-        expiresAt: intentExpiresAt,
-      };
+      return this.buildIntentResponse(savedInvestment, targetProduct, false);
     } catch (error: unknown) {
       await queryRunner.rollbackTransaction();
+
+      if (idempotencyKey && this.isPgUniqueViolation(error)) {
+        const investor = await this.investmentRepo.manager.findOne(
+          InvestorProfile,
+          {
+            where: { user: { id: userId } },
+            relations: ['user'],
+          },
+        );
+        const wallet = investor?.user?.walletAddress;
+        if (wallet) {
+          const existingIntent = await this.investmentRepo.findOne({
+            where: { expectedWalletAddress: wallet, idempotencyKey },
+            relations: ['asset', 'asset.products', 'investor', 'investor.user'],
+          });
+          if (existingIntent) {
+            if (existingIntent.investor?.user?.id !== userId) {
+              throw new ConflictException(
+                'Idempotency key is already associated with another account.',
+              );
+            }
+            const product = this.resolveTargetProduct(
+              existingIntent.asset,
+              existingIntent.expectedTokenAddress,
+              existingIntent.productId,
+            );
+            return this.buildIntentResponse(existingIntent, product, true);
+          }
+        }
+      }
+
       const stack = error instanceof Error ? error.stack : undefined;
       this.logger.error(
         `Failed to create investment intent: ${this.formatError(error)}`,
@@ -931,61 +1020,67 @@ export class InvestmentService implements OnModuleInit {
       );
     }
 
-    await this.investmentRepo.manager.transaction(async (manager) => {
-      const locked = await manager.findOne(Investment, {
-        where: { id: investmentId },
-        lock: { mode: 'pessimistic_write' },
+    const finalStatus: InvestmentStatus =
+      await this.investmentRepo.manager.transaction(async (manager) => {
+        const locked = await manager.findOne(Investment, {
+          where: { id: investmentId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!locked) {
+          throw new NotFoundException('Investment not found.');
+        }
+
+        if (locked.status === InvestmentStatus.CONFIRMED) {
+          return InvestmentStatus.CONFIRMED;
+        }
+
+        if (locked.status === InvestmentStatus.FAILED) {
+          throw new ConflictException('This investment has already failed.');
+        }
+
+        if (locked.txHash && locked.txHash.toLowerCase() !== normalizedHash) {
+          throw new ConflictException(
+            'A different blockchain transaction is already processing for this investment.',
+          );
+        }
+
+        locked.txHash = normalizedHash;
+        locked.status = InvestmentStatus.PROCESSING;
+
+        await manager.save(Investment, locked);
+        return InvestmentStatus.PROCESSING;
       });
 
-      if (!locked) {
-        throw new NotFoundException('Investment not found.');
-      }
-
-      if (locked.status === InvestmentStatus.CONFIRMED) {
-        return;
-      }
-
-      if (locked.status === InvestmentStatus.FAILED) {
-        throw new ConflictException('This investment has already failed.');
-      }
-
-      if (locked.txHash && locked.txHash.toLowerCase() !== normalizedHash) {
-        throw new ConflictException(
-          'A different blockchain transaction is already processing for this investment.',
-        );
-      }
-
-      locked.txHash = normalizedHash;
-      locked.status = InvestmentStatus.PROCESSING;
-
-      await manager.save(Investment, locked);
-    });
-
-    await this.investmentQueue.add(
-      'verify-onchain-investment',
-      {
-        investmentId,
-        txHash: normalizedHash,
-      },
-      {
-        jobId: `onchain-${investmentId}-${normalizedHash}`,
-        attempts: 30,
-        backoff: {
-          type: 'fixed',
-          delay: 5000,
+    if (finalStatus !== InvestmentStatus.CONFIRMED) {
+      await this.investmentQueue.add(
+        'verify-onchain-investment',
+        {
+          investmentId,
+          txHash: normalizedHash,
         },
-        removeOnComplete: true,
-        removeOnFail: false,
-      },
-    );
+        {
+          jobId: `onchain-${investmentId}-${normalizedHash}`,
+          attempts: 30,
+          backoff: {
+            type: 'fixed',
+            delay: 5000,
+          },
+          removeOnComplete: true,
+          removeOnFail: false,
+        },
+      );
+    }
 
     return {
       success: true,
       investmentId,
-      status: InvestmentStatus.PROCESSING,
+      status: finalStatus,
       txHash: normalizedHash,
       message:
-        'Transaction submitted. Remzik is verifying the blockchain transaction.',
+        finalStatus === InvestmentStatus.CONFIRMED
+          ? 'Transaction already confirmed.'
+          : 'Transaction submitted. Remzik is verifying the blockchain transaction.',
     };
   }
 
@@ -1644,7 +1739,10 @@ export class InvestmentService implements OnModuleInit {
       );
     }
 
-    if (investment.status === InvestmentStatus.CONFIRMED) {
+    if (
+      investment.status === InvestmentStatus.CONFIRMED ||
+      investment.status === InvestmentStatus.PROCESSING
+    ) {
       return investment;
     }
 
@@ -1884,6 +1982,7 @@ export class InvestmentService implements OnModuleInit {
       investment.investor.user.walletAddress,
       investment.units.toString(),
       decimals,
+      investment.id,
     )) as BlockchainTransferReceipt | null;
 
     if (!receipt) {

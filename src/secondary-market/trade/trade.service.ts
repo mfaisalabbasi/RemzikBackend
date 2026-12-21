@@ -61,6 +61,12 @@ export class TradeService {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private isPgUniqueViolation(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e.code === '23505' || e.driverError?.code === '23505';
+  }
+
   private async assertTraderWhitelisted(
     user: TraderUserLike | null | undefined,
     roleLabel: 'buyer' | 'seller',
@@ -177,8 +183,12 @@ export class TradeService {
     listingId: string,
     buyer: InvestorProfile,
     settlementMode: 'OFF_CHAIN' | 'ON_CHAIN' = 'ON_CHAIN',
+    idempotencyKey?: string,
   ) {
     await this.assertTraderWhitelisted(buyer?.user, 'buyer');
+    const normalizedKey = idempotencyKey?.trim()
+      ? idempotencyKey.trim().slice(0, 128)
+      : null;
 
     if (!this.tradeLockService.lock(listingId)) {
       throw new BadRequestException('Transaction in progress...');
@@ -187,6 +197,27 @@ export class TradeService {
     try {
       const result = await this.tradeRepo.manager.transaction(
         async (manager: EntityManager) => {
+          if (normalizedKey) {
+            const existingByKey = await manager.findOne(Trade, {
+              where: { buyerId: buyer.id, idempotencyKey: normalizedKey },
+              lock: { mode: 'pessimistic_write' },
+            });
+            if (existingByKey) {
+              return {
+                success: true,
+                tradeId: existingByKey.id,
+                productId: existingByKey.productId,
+                tokenAddress: null,
+                status: existingByKey.status,
+                settlementMode: existingByKey.settlementMode,
+                listingId: existingByKey.listingId,
+                totalPrice: Number(existingByKey.totalPrice),
+                sellerUserId: undefined,
+                idempotentReplay: true,
+              };
+            }
+          }
+
           const listing = await manager
             .getRepository(SecondaryMarketListing)
             .createQueryBuilder('listing')
@@ -194,7 +225,11 @@ export class TradeService {
             .where('listing.id = :listingId', { listingId })
             .getOne();
 
-          if (!listing || listing.status !== ListingStatus.ACTIVE) {
+          if (
+            !listing ||
+            listing.status !== ListingStatus.ACTIVE ||
+            listing.blockchainStatus === 'CANCELLED'
+          ) {
             throw new BadRequestException('Listing is no longer active.');
           }
 
@@ -229,6 +264,7 @@ export class TradeService {
           }
 
           const trade = manager.create(Trade, {
+            buyerId: buyer.id,
             buyer,
             seller: sellerProfile,
             listingId: listing.id,
@@ -245,6 +281,7 @@ export class TradeService {
               settlementMode === 'ON_CHAIN'
                 ? SettlementMode.ON_CHAIN
                 : SettlementMode.OFF_CHAIN,
+            ...(normalizedKey ? { idempotencyKey: normalizedKey } : {}),
             executedAt: new Date(),
           });
 
@@ -263,43 +300,68 @@ export class TradeService {
             listingId: listing.id,
             totalPrice,
             sellerUserId: sellerProfile.user?.id,
+            idempotentReplay: false,
           };
         },
       );
 
-      try {
-        await this.notificationOrchestrator.buildAndSave(
-          buyer.user.id,
-          'trade.intent_created',
-          {
-            title: 'Trade Intent Created',
-            message: `Your trade intent for listing ${listingId} has been initialized.`,
-            tradeId: result.tradeId,
-            productId: result.productId,
-            timestamp: new Date(),
-          },
-        );
-
-        if (result.sellerUserId) {
+      if (!result.idempotentReplay) {
+        try {
           await this.notificationOrchestrator.buildAndSave(
-            result.sellerUserId,
+            buyer.user.id,
             'trade.intent_created',
             {
-              title: 'Listing Pending Sale',
-              message: 'A buyer has initiated a trade intent for your listing.',
+              title: 'Trade Intent Created',
+              message: `Your trade intent for listing ${listingId} has been initialized.`,
               tradeId: result.tradeId,
               productId: result.productId,
               timestamp: new Date(),
             },
           );
+
+          if (result.sellerUserId) {
+            await this.notificationOrchestrator.buildAndSave(
+              result.sellerUserId,
+              'trade.intent_created',
+              {
+                title: 'Listing Pending Sale',
+                message:
+                  'A buyer has initiated a trade intent for your listing.',
+                tradeId: result.tradeId,
+                productId: result.productId,
+                timestamp: new Date(),
+              },
+            );
+          }
+        } catch (err: unknown) {
+          this.logger.error(
+            `Failed to send trade intent notification: ${this.formatError(err)}`,
+          );
         }
-      } catch (err: unknown) {
-        this.logger.error(
-          `Failed to send trade intent notification: ${this.formatError(err)}`,
-        );
       }
 
       return result;
+    } catch (error: unknown) {
+      if (normalizedKey && this.isPgUniqueViolation(error)) {
+        const existingByKey = await this.tradeRepo.findOne({
+          where: { buyerId: buyer.id, idempotencyKey: normalizedKey },
+        });
+        if (existingByKey) {
+          return {
+            success: true,
+            tradeId: existingByKey.id,
+            productId: existingByKey.productId,
+            tokenAddress: null,
+            status: existingByKey.status,
+            settlementMode: existingByKey.settlementMode,
+            listingId: existingByKey.listingId,
+            totalPrice: Number(existingByKey.totalPrice),
+            sellerUserId: undefined,
+            idempotentReplay: true,
+          };
+        }
+      }
+      throw error;
     } finally {
       this.tradeLockService.unlock(listingId);
     }
@@ -314,7 +376,7 @@ export class TradeService {
       throw new BadRequestException('Invalid transaction hash.');
     }
 
-    const normalizedHash = txHash.toLowerCase();
+    const normalizedHash = txHash.trim().toLowerCase();
 
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
@@ -342,6 +404,15 @@ export class TradeService {
       }
       throw new ConflictException(
         'Trade has already been completed with another transaction.',
+      );
+    }
+
+    const existingByHash = await this.tradeRepo.findOne({
+      where: { txHash: normalizedHash },
+    });
+    if (existingByHash && existingByHash.id !== tradeId) {
+      throw new ConflictException(
+        'Transaction hash is already associated with another trade.',
       );
     }
 
@@ -375,6 +446,8 @@ export class TradeService {
   }
 
   async verifyOnChainTrade(tradeId: string, txHash: string) {
+    const normalizedHash = txHash.trim().toLowerCase();
+
     const trade = await this.tradeRepo.findOne({
       where: { id: tradeId },
       relations: [
@@ -394,6 +467,11 @@ export class TradeService {
     }
 
     if (trade.status === TradeStatus.COMPLETED) {
+      if (trade.txHash && trade.txHash.toLowerCase() !== normalizedHash) {
+        throw new ConflictException(
+          'Trade has already been completed with another transaction.',
+        );
+      }
       return {
         success: true,
         tradeId,
@@ -402,8 +480,17 @@ export class TradeService {
       };
     }
 
+    const existingByHash = await this.tradeRepo.findOne({
+      where: { txHash: normalizedHash },
+    });
+    if (existingByHash && existingByHash.id !== tradeId) {
+      throw new ConflictException(
+        'Transaction hash is already associated with another trade.',
+      );
+    }
+
     const provider = this.blockchainService.getProvider();
-    const receipt = await provider.getTransactionReceipt(txHash);
+    const receipt = await provider.getTransactionReceipt(normalizedHash);
 
     if (!receipt) {
       throw new BadRequestException('Transaction not mined yet.');
@@ -437,7 +524,17 @@ export class TradeService {
             tradeId,
             status: TradeStatus.COMPLETED,
             txHash: lockedTrade.txHash,
+            alreadyCompleted: true,
           };
+        }
+
+        if (
+          lockedTrade.txHash &&
+          lockedTrade.txHash.toLowerCase() !== normalizedHash
+        ) {
+          throw new ConflictException(
+            'A different transaction hash is already linked to this trade.',
+          );
         }
 
         await this.ownershipService.removeUnits(
@@ -458,7 +555,7 @@ export class TradeService {
 
         lockedTrade.status = TradeStatus.COMPLETED;
         lockedTrade.productId = resolvedProductId;
-        lockedTrade.txHash = txHash.toLowerCase();
+        lockedTrade.txHash = normalizedHash;
         lockedTrade.settlementMode = SettlementMode.ON_CHAIN;
         const savedTrade = await manager.save(Trade, lockedTrade);
 
@@ -473,7 +570,7 @@ export class TradeService {
             adminId: trade.buyer.user.id,
             targetId: savedTrade.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `On-chain atomic trade intent verified successfully (TX: ${txHash}, productId: ${resolvedProductId || 'legacy'})`,
+            reason: `On-chain atomic trade intent verified successfully (TX: ${normalizedHash}, productId: ${resolvedProductId || 'legacy'})`,
           },
           manager,
         );
@@ -483,43 +580,46 @@ export class TradeService {
           tradeId,
           productId: resolvedProductId,
           status: TradeStatus.COMPLETED,
-          txHash,
+          txHash: normalizedHash,
+          alreadyCompleted: false,
         };
       },
     );
 
-    try {
-      const assetTitle = trade.asset?.title || 'Asset Shares';
-      if (trade.buyer?.user?.id) {
-        await this.notificationOrchestrator.buildAndSave(
-          trade.buyer.user.id,
-          'trade.completed',
-          {
-            title: 'Trade Completed!',
-            message: `You successfully purchased ${trade.units} units of "${assetTitle}".`,
-            tradeId,
-            productId: resolvedProductId,
-            timestamp: new Date(),
-          },
+    if (!result.alreadyCompleted) {
+      try {
+        const assetTitle = trade.asset?.title || 'Asset Shares';
+        if (trade.buyer?.user?.id) {
+          await this.notificationOrchestrator.buildAndSave(
+            trade.buyer.user.id,
+            'trade.completed',
+            {
+              title: 'Trade Completed!',
+              message: `You successfully purchased ${trade.units} units of "${assetTitle}".`,
+              tradeId,
+              productId: resolvedProductId,
+              timestamp: new Date(),
+            },
+          );
+        }
+        if (trade.seller?.user?.id) {
+          await this.notificationOrchestrator.buildAndSave(
+            trade.seller.user.id,
+            'trade.completed',
+            {
+              title: 'Units Sold Successfully',
+              message: `You successfully sold ${trade.units} units of "${assetTitle}".`,
+              tradeId,
+              productId: resolvedProductId,
+              timestamp: new Date(),
+            },
+          );
+        }
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send trade completion notification: ${this.formatError(err)}`,
         );
       }
-      if (trade.seller?.user?.id) {
-        await this.notificationOrchestrator.buildAndSave(
-          trade.seller.user.id,
-          'trade.completed',
-          {
-            title: 'Units Sold Successfully',
-            message: `You successfully sold ${trade.units} units of "${assetTitle}".`,
-            tradeId,
-            productId: resolvedProductId,
-            timestamp: new Date(),
-          },
-        );
-      }
-    } catch (err: unknown) {
-      this.logger.error(
-        `Failed to send trade completion notification: ${this.formatError(err)}`,
-      );
     }
 
     return result;
@@ -569,7 +669,11 @@ export class TradeService {
             .where('listing.id = :listingId', { listingId })
             .getOne();
 
-          if (!listing || listing.status !== ListingStatus.ACTIVE) {
+          if (
+            !listing ||
+            listing.status !== ListingStatus.ACTIVE ||
+            listing.blockchainStatus === 'CANCELLED'
+          ) {
             throw new BadRequestException('Listing is no longer active');
           }
 
@@ -672,6 +776,7 @@ export class TradeService {
             }
 
             const trade = manager.create(Trade, {
+              buyerId: buyer.id,
               buyer,
               seller: sellerProfile,
               listingId: listing.id,
@@ -715,6 +820,7 @@ export class TradeService {
           }
 
           const trade = manager.create(Trade, {
+            buyerId: buyer.id,
             buyer,
             seller: sellerProfile,
             listingId: listing.id,
@@ -758,8 +864,31 @@ export class TradeService {
     buyer: InvestorProfile,
     txHash: string,
   ): Promise<Trade> {
-    const savedTrade = await this.tradeRepo.manager.transaction(
+    const normalizedHash = txHash.trim().toLowerCase();
+
+    const existingByHash = await this.tradeRepo.findOne({
+      where: { txHash: normalizedHash },
+      relations: ['seller', 'buyer', 'asset', 'product'],
+    });
+    if (existingByHash && existingByHash.listingId !== listingId) {
+      throw new ConflictException(
+        'Transaction hash is already associated with another listing trade.',
+      );
+    }
+
+    const result = await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
+        const listing = await manager
+          .getRepository(SecondaryMarketListing)
+          .createQueryBuilder('listing')
+          .setLock('pessimistic_write')
+          .where('listing.id = :listingId', { listingId })
+          .getOne();
+
+        if (!listing) {
+          throw new NotFoundException('Listing not found');
+        }
+
         const lockedTrade = await manager.findOne(Trade, {
           where: { listingId, status: TradeStatus.PENDING },
           lock: { mode: 'pessimistic_write' },
@@ -778,17 +907,26 @@ export class TradeService {
                 'buyer.user',
               ],
             })
-          : null;
+          : await manager.findOne(Trade, {
+              where: { txHash: normalizedHash },
+              relations: [
+                'seller',
+                'buyer',
+                'asset',
+                'asset.products',
+                'product',
+                'seller.user',
+                'buyer.user',
+              ],
+            });
 
-        const listing = await manager
-          .getRepository(SecondaryMarketListing)
-          .createQueryBuilder('listing')
-          .setLock('pessimistic_write')
-          .where('listing.id = :listingId', { listingId })
-          .getOne();
-
-        if (!listing) {
-          throw new NotFoundException('Listing not found');
+        if (trade && trade.status === TradeStatus.COMPLETED) {
+          if (trade.txHash && trade.txHash.toLowerCase() !== normalizedHash) {
+            throw new ConflictException(
+              'Trade has already been completed with another transaction.',
+            );
+          }
+          return { saved: trade, alreadyCompleted: true };
         }
 
         const asset = await manager.findOne(Asset, {
@@ -811,6 +949,7 @@ export class TradeService {
 
         if (!trade) {
           const created = manager.create(Trade, {
+            buyerId: buyer.id,
             buyer,
             seller: sellerProfile,
             listingId: listing.id,
@@ -831,7 +970,7 @@ export class TradeService {
 
         trade.status = TradeStatus.COMPLETED;
         trade.productId = resolvedProductId;
-        trade.txHash = txHash;
+        trade.txHash = normalizedHash;
         trade.settlementMode = SettlementMode.ON_CHAIN;
         const saved = await manager.save(Trade, trade);
 
@@ -859,37 +998,39 @@ export class TradeService {
             adminId: buyer.user.id,
             targetId: saved.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `On-chain atomic trade synced successfully via indexer (TX: ${txHash}, productId: ${resolvedProductId || 'legacy'})`,
+            reason: `On-chain atomic trade synced successfully via indexer (TX: ${normalizedHash}, productId: ${resolvedProductId || 'legacy'})`,
           },
           manager,
         );
 
-        return saved;
+        return { saved, alreadyCompleted: false };
       },
     );
 
-    try {
-      if (buyer?.user?.id) {
-        await this.notificationOrchestrator.buildAndSave(
-          buyer.user.id,
-          'trade.completed',
-          {
-            title: 'Trade Synced & Completed',
-            message:
-              'Your on-chain trade has been successfully synced and completed.',
-            tradeId: savedTrade.id,
-            productId: savedTrade.productId,
-            timestamp: new Date(),
-          },
+    if (!result.alreadyCompleted) {
+      try {
+        if (buyer?.user?.id) {
+          await this.notificationOrchestrator.buildAndSave(
+            buyer.user.id,
+            'trade.completed',
+            {
+              title: 'Trade Synced & Completed',
+              message:
+                'Your on-chain trade has been successfully synced and completed.',
+              tradeId: result.saved.id,
+              productId: result.saved.productId,
+              timestamp: new Date(),
+            },
+          );
+        }
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send sync trade notification: ${this.formatError(err)}`,
         );
       }
-    } catch (err: unknown) {
-      this.logger.error(
-        `Failed to send sync trade notification: ${this.formatError(err)}`,
-      );
     }
 
-    return savedTrade;
+    return result.saved;
   }
 
   async settleTrade(tradeId: string, currentUserId: string): Promise<Trade> {
@@ -910,6 +1051,16 @@ export class TradeService {
 
       if (!trade || trade.buyer.user.id !== currentUserId)
         throw new BadRequestException('Unauthorized or trade not found');
+      if (trade.status === TradeStatus.COMPLETED) {
+        return {
+          savedTxTrade: trade,
+          buyerUserId: trade.buyer?.user?.id,
+          sellerUserId: trade.seller?.user?.id,
+          assetTitle: trade.asset?.title || 'Asset',
+          productId: trade.productId ?? null,
+          alreadyCompleted: true,
+        };
+      }
       if (
         trade.status !== TradeStatus.LOCKED &&
         trade.status !== TradeStatus.PENDING
@@ -932,6 +1083,10 @@ export class TradeService {
         trade.units.toString(),
       )) as ChainTxReceiptLike;
 
+      const normalizedTxHash = String(receipt?.hash || '')
+        .trim()
+        .toLowerCase();
+
       return this.tradeRepo.manager.transaction(async (manager) => {
         const txTrade = await manager.findOne(Trade, {
           where: { id: tradeId },
@@ -939,6 +1094,16 @@ export class TradeService {
         });
 
         if (!txTrade) throw new NotFoundException('Trade not found.');
+        if (txTrade.status === TradeStatus.COMPLETED) {
+          return {
+            savedTxTrade: txTrade,
+            buyerUserId: trade.buyer?.user?.id,
+            sellerUserId: trade.seller?.user?.id,
+            assetTitle: trade.asset?.title || 'Asset',
+            productId: resolvedProductId,
+            alreadyCompleted: true,
+          };
+        }
 
         const escrow = await manager.findOne(Escrow, { where: { tradeId } });
         if (escrow) {
@@ -968,7 +1133,7 @@ export class TradeService {
 
         txTrade.status = TradeStatus.COMPLETED;
         txTrade.productId = resolvedProductId;
-        txTrade.txHash = receipt.hash ?? '';
+        txTrade.txHash = normalizedTxHash || null;
         txTrade.settlementMode = SettlementMode.OFF_CHAIN;
         const savedTxTrade = await manager.save(Trade, txTrade);
 
@@ -983,7 +1148,7 @@ export class TradeService {
             adminId: currentUserId,
             targetId: trade.id,
             action: AdminAction.TRADE_COMPLETED,
-            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${receipt.hash ?? ''}, productId: ${resolvedProductId || 'legacy'}).`,
+            reason: `Off-chain trade escrow settlement finalized on-chain (TX: ${normalizedTxHash}, productId: ${resolvedProductId || 'legacy'}).`,
           },
           manager,
         );
@@ -994,42 +1159,45 @@ export class TradeService {
           sellerUserId: trade.seller?.user?.id,
           assetTitle: trade.asset?.title || 'Asset',
           productId: resolvedProductId,
+          alreadyCompleted: false,
         };
       });
     });
 
-    try {
-      if (tradeResult.buyerUserId) {
-        await this.notificationOrchestrator.buildAndSave(
-          tradeResult.buyerUserId,
-          'trade.completed',
-          {
-            title: 'Escrow Settlement Completed',
-            message: `Your trade for "${tradeResult.assetTitle}" has been settled.`,
-            tradeId,
-            productId: tradeResult.productId,
-            timestamp: new Date(),
-          },
+    if (!tradeResult.alreadyCompleted) {
+      try {
+        if (tradeResult.buyerUserId) {
+          await this.notificationOrchestrator.buildAndSave(
+            tradeResult.buyerUserId,
+            'trade.completed',
+            {
+              title: 'Escrow Settlement Completed',
+              message: `Your trade for "${tradeResult.assetTitle}" has been settled.`,
+              tradeId,
+              productId: tradeResult.productId,
+              timestamp: new Date(),
+            },
+          );
+        }
+        if (tradeResult.sellerUserId) {
+          await this.notificationOrchestrator.buildAndSave(
+            tradeResult.sellerUserId,
+            'trade.completed',
+            {
+              title: 'Escrow Released & Paid',
+              message:
+                'Funds for your sold asset units have been released to your account.',
+              tradeId,
+              productId: tradeResult.productId,
+              timestamp: new Date(),
+            },
+          );
+        }
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send escrow settlement notification: ${this.formatError(err)}`,
         );
       }
-      if (tradeResult.sellerUserId) {
-        await this.notificationOrchestrator.buildAndSave(
-          tradeResult.sellerUserId,
-          'trade.completed',
-          {
-            title: 'Escrow Released & Paid',
-            message:
-              'Funds for your sold asset units have been released to your account.',
-            tradeId,
-            productId: tradeResult.productId,
-            timestamp: new Date(),
-          },
-        );
-      }
-    } catch (err: unknown) {
-      this.logger.error(
-        `Failed to send escrow settlement notification: ${this.formatError(err)}`,
-      );
     }
 
     return tradeResult.savedTxTrade;
@@ -1119,7 +1287,11 @@ export class TradeService {
             lock: { mode: 'pessimistic_write' },
           });
 
-          if (listing && listing.status === ListingStatus.PENDING) {
+          if (
+            listing &&
+            listing.status === ListingStatus.PENDING &&
+            listing.blockchainStatus !== 'CANCELLED'
+          ) {
             listing.status = ListingStatus.ACTIVE;
             await manager.save(SecondaryMarketListing, listing);
           }

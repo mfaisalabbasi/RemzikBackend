@@ -13,6 +13,11 @@ import { Asset } from 'src/asset/asset.entity';
 import { InvestmentProduct } from 'src/asset/investment-product.entity';
 
 @Entity('secondary_market_listings')
+@Index(['txHash'], { unique: true, where: '"txHash" IS NOT NULL' })
+@Index('UQ_listings_seller_idempotency', ['sellerId', 'idempotencyKey'], {
+  unique: true,
+  where: '"idempotencyKey" IS NOT NULL',
+})
 export class SecondaryMarketListing {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -39,8 +44,11 @@ export class SecondaryMarketListing {
   @Column({ type: 'varchar', nullable: true })
   tokenAddress: string | null;
 
-  @Column({ nullable: true })
-  txHash: string;
+  @Column({ type: 'varchar', nullable: true })
+  txHash: string | null;
+
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  idempotencyKey?: string | null;
 
   @Index()
   @Column()

@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   Logger,
@@ -91,6 +92,12 @@ export class DistributionService {
 
   private formatError(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
+  }
+
+  private isPgUniqueViolation(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e.code === '23505' || e.driverError?.code === '23505';
   }
 
   private resolveTokenAddressForAsset(
@@ -223,6 +230,20 @@ export class DistributionService {
       );
 
       const resolvedProductId = productId ?? income.productId ?? null;
+      const deterministicBatchId = `BATCH-INC-${incomeId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
+
+      const existingBatch = await manager.findOne(Distribution, {
+        where: { batchId: deterministicBatchId },
+      });
+      if (existingBatch) {
+        return {
+          success: true,
+          batchId: deterministicBatchId,
+          productId: resolvedProductId,
+          status: 'PENDING_ADMIN_APPROVAL',
+          alreadyExists: true,
+        };
+      }
 
       income.isDistributed = true;
       await manager.save(AssetIncome, income);
@@ -234,6 +255,7 @@ export class DistributionService {
         manager,
         resolvedProductId,
         requestedOrgId,
+        deterministicBatchId,
       );
     });
   }
@@ -245,6 +267,7 @@ export class DistributionService {
     existingManager?: EntityManager,
     productId?: string | null,
     requestedOrgId?: string,
+    explicitBatchId?: string,
   ) {
     if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
       throw new BadRequestException(
@@ -307,7 +330,8 @@ export class DistributionService {
         0,
       );
 
-      const batchId = `BATCH-${Date.now()}-${assetId.substring(0, 4)}`;
+      const batchId =
+        explicitBatchId || `BATCH-${Date.now()}-${assetId.substring(0, 4)}`;
       batchIdResult = batchId;
       let allocatedGrossTotal = 0;
 
@@ -331,21 +355,31 @@ export class DistributionService {
         const preferredMode =
           holder.investor.distributionMode || DistributionMode.OFF_CHAIN;
 
-        await manager.save(
-          manager.create(Distribution, {
-            asset: holder.asset,
-            product: holderProductId
-              ? ({ id: holderProductId } as InvestmentProduct)
-              : null,
-            productId: holderProductId,
-            investor: holder.investor,
-            amount: grossUserYield,
-            period: new Date().toISOString(),
-            status: PayoutStatus.PENDING,
-            distributionMode: preferredMode,
-            batchId,
-          }),
-        );
+        try {
+          await manager.save(
+            manager.create(Distribution, {
+              asset: holder.asset,
+              product: holderProductId
+                ? ({ id: holderProductId } as InvestmentProduct)
+                : null,
+              productId: holderProductId,
+              investor: holder.investor,
+              amount: grossUserYield,
+              period: new Date().toISOString(),
+              status: PayoutStatus.PENDING,
+              distributionMode: preferredMode,
+              batchId,
+            }),
+          );
+        } catch (err: unknown) {
+          if (this.isPgUniqueViolation(err)) {
+            this.logger.warn(
+              `Duplicate distribution skipped for batch ${batchId}, investor ${holder.investor.id}`,
+            );
+          } else {
+            throw err;
+          }
+        }
       }
 
       return {
@@ -867,8 +901,13 @@ export class DistributionService {
     };
   }
 
-  async confirmOnChainClaim(batchId: string, userId: string) {
+  async confirmOnChainClaim(batchId: string, userId: string, txHash?: string) {
     const cleanBatchId = batchId.trim();
+    const normalizedTxHash = txHash ? txHash.trim().toLowerCase() : null;
+
+    if (normalizedTxHash && !ethers.isHexString(normalizedTxHash, 32)) {
+      throw new BadRequestException('Invalid claim transaction hash.');
+    }
 
     const result = await this.dataSource.transaction(async (manager) => {
       const investor = await manager.findOne(InvestorProfile, {
@@ -877,6 +916,18 @@ export class DistributionService {
 
       if (!investor) {
         throw new NotFoundException('Investor profile not found for user.');
+      }
+
+      if (normalizedTxHash) {
+        const existingWithHash = await manager.findOne(Distribution, {
+          where: { claimTxHash: normalizedTxHash },
+          relations: ['investor'],
+        });
+        if (existingWithHash && existingWithHash.investor?.id !== investor.id) {
+          throw new ConflictException(
+            'Claim transaction hash is already associated with another investor.',
+          );
+        }
       }
 
       const distribution = await manager
@@ -894,6 +945,15 @@ export class DistributionService {
       }
 
       if (distribution.status === PayoutStatus.PAID) {
+        if (
+          normalizedTxHash &&
+          distribution.claimTxHash &&
+          distribution.claimTxHash.toLowerCase() !== normalizedTxHash
+        ) {
+          throw new ConflictException(
+            'Distribution was already claimed with a different transaction hash.',
+          );
+        }
         return {
           success: true,
           status: PayoutStatus.PAID,
@@ -902,7 +962,21 @@ export class DistributionService {
       }
 
       distribution.status = PayoutStatus.PAID;
-      await manager.save(distribution);
+      distribution.claimedAt = new Date();
+      if (normalizedTxHash) {
+        distribution.claimTxHash = normalizedTxHash;
+      }
+
+      try {
+        await manager.save(distribution);
+      } catch (err: unknown) {
+        if (this.isPgUniqueViolation(err)) {
+          throw new ConflictException(
+            'Claim transaction hash is already in use.',
+          );
+        }
+        throw err;
+      }
 
       return {
         success: true,

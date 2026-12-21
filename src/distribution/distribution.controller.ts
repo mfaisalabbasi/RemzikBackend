@@ -148,7 +148,7 @@ export class DistributionController {
   @UseGuards(JwtAuthGuard)
   @Post('confirm-onchain-claim')
   async confirmOnChainClaim(
-    @Body() body: { batchId?: string },
+    @Body() body: { batchId?: string; txHash?: string },
     @Request() req: AuthenticatedRequest,
   ) {
     const batchId = body?.batchId;
@@ -156,7 +156,11 @@ export class DistributionController {
       throw new BadRequestException('The payload field "batchId" is required.');
     }
     const userId = this.extractUserId(req);
-    return this.distributionService.confirmOnChainClaim(batchId, userId);
+    return this.distributionService.confirmOnChainClaim(
+      batchId,
+      userId,
+      body?.txHash,
+    );
   }
 
   @UseGuards(JwtAuthGuard)

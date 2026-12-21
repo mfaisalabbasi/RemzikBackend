@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
+import { ethers } from 'ethers';
 import { Investment } from '../../../investment/investment.entity';
 import { InvestmentStatus } from '../../../investment/enums/investment-status.enum';
 import { OwnershipService } from '../../../ownership/ownership.service';
@@ -112,10 +113,22 @@ export class InvestmentHandler {
         .where('token.productId = :productId', { productId: product.id })
         .getOne();
 
-      const parsedUnits = Number(amountUnits);
+      const decimals = Number.isInteger(Number(token?.decimals))
+        ? Number(token?.decimals)
+        : 18;
+      let parsedUnits = 0;
+      try {
+        parsedUnits = Number(ethers.formatUnits(amountUnits, decimals));
+      } catch {
+        this.logger.error(
+          `Invalid amountUnits "${amountUnits}" (decimals=${decimals}) in event for tx ${txHash}`,
+        );
+        return;
+      }
+
       if (!Number.isFinite(parsedUnits) || parsedUnits <= 0) {
         this.logger.error(
-          `Invalid amountUnits "${amountUnits}" in event for tx ${txHash}`,
+          `Invalid parsed units "${parsedUnits}" from "${amountUnits}" in event for tx ${txHash}`,
         );
         return;
       }

@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   InternalServerErrorException,
@@ -47,6 +48,12 @@ export class ListingService {
 
   private formatError(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
+  }
+
+  private isPgUniqueViolation(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e.code === '23505' || e.driverError?.code === '23505';
   }
 
   private async assertSellerWhitelisted(userId: string): Promise<void> {
@@ -131,8 +138,18 @@ export class ListingService {
     listingId: string,
   ): Promise<SecondaryMarketListing> {
     await this.assertSellerWhitelisted(sellerId);
+    const normalizedTxHash = txHash.trim().toLowerCase();
 
     return this.listingMutex.runExclusive(async () => {
+      const existingByHash = await this.listingRepo.findOne({
+        where: { txHash: normalizedTxHash },
+      });
+      if (existingByHash && existingByHash.id !== listingId) {
+        throw new ConflictException(
+          'Transaction hash is already associated with another listing.',
+        );
+      }
+
       const isActive = await this.blockchainService.isListingActive(listingId);
       if (!isActive) {
         throw new BadRequestException(
@@ -150,8 +167,48 @@ export class ListingService {
         dto.productId,
       );
 
+      let wasAlreadyConfirmed = false;
+
       const savedListing = await this.listingRepo.manager.transaction(
         async (manager: EntityManager) => {
+          const existing = await manager.findOne(SecondaryMarketListing, {
+            where: { id: listingId },
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          if (existing) {
+            if (existing.sellerId !== sellerId) {
+              throw new ConflictException(
+                'Listing ID belongs to another seller.',
+              );
+            }
+            if (
+              existing.status === ListingStatus.ACTIVE &&
+              existing.blockchainStatus === 'CONFIRMED' &&
+              existing.txHash?.toLowerCase() === normalizedTxHash
+            ) {
+              wasAlreadyConfirmed = true;
+              return existing;
+            }
+            if (existing.status === ListingStatus.SOLD) {
+              throw new ConflictException('Listing has already been sold.');
+            }
+            if (
+              existing.status === ListingStatus.CANCELLED ||
+              existing.blockchainStatus === 'CANCELLED'
+            ) {
+              throw new ConflictException(
+                'Listing has been cancelled and cannot be reactivated.',
+              );
+            }
+            existing.productId = existing.productId || productId;
+            existing.tokenAddress = existing.tokenAddress || tokenAddress;
+            existing.status = ListingStatus.ACTIVE;
+            existing.blockchainStatus = 'CONFIRMED';
+            existing.txHash = normalizedTxHash;
+            return manager.save(SecondaryMarketListing, existing);
+          }
+
           const listing = manager.create(SecondaryMarketListing, {
             id: listingId,
             sellerId,
@@ -163,7 +220,7 @@ export class ListingService {
             expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
             status: ListingStatus.ACTIVE,
             blockchainStatus: 'CONFIRMED',
-            txHash,
+            txHash: normalizedTxHash,
           });
 
           const saved = await manager.save(SecondaryMarketListing, listing);
@@ -173,7 +230,7 @@ export class ListingService {
               adminId: sellerId,
               targetId: saved.id,
               action: AdminAction.LISTING_CREATED,
-              reason: `Listing confirmed on-chain${productId ? ` (tranche ${productId})` : ''}. TX: ${txHash}`,
+              reason: `Listing confirmed on-chain${productId ? ` (tranche ${productId})` : ''}. TX: ${normalizedTxHash}`,
             },
             manager,
           );
@@ -181,22 +238,24 @@ export class ListingService {
         },
       );
 
-      try {
-        await this.notificationOrchestrator.buildAndSave(
-          sellerId,
-          'listing.created',
-          {
-            title: 'Secondary Market Listing Active',
-            message: `Your listing for ${dto.unitsForSale} units of "${asset.title}" is now active on the marketplace.`,
-            listingId: savedListing.id,
-            productId: savedListing.productId,
-            timestamp: new Date(),
-          },
-        );
-      } catch (err: unknown) {
-        this.logger.error(
-          `Failed to send listing creation notification: ${this.formatError(err)}`,
-        );
+      if (!wasAlreadyConfirmed) {
+        try {
+          await this.notificationOrchestrator.buildAndSave(
+            sellerId,
+            'listing.created',
+            {
+              title: 'Secondary Market Listing Active',
+              message: `Your listing for ${dto.unitsForSale} units of "${asset.title}" is now active on the marketplace.`,
+              listingId: savedListing.id,
+              productId: savedListing.productId,
+              timestamp: new Date(),
+            },
+          );
+        } catch (err: unknown) {
+          this.logger.error(
+            `Failed to send listing creation notification: ${this.formatError(err)}`,
+          );
+        }
       }
 
       return savedListing;
@@ -210,8 +269,12 @@ export class ListingService {
     listingId: string;
     productId: string | null;
     tokenAddress: string | null;
+    idempotentReplay?: boolean;
   }> {
     await this.assertSellerWhitelisted(sellerId);
+    const idempotencyKey = dto.idempotencyKey?.trim()
+      ? dto.idempotencyKey.trim().slice(0, 128)
+      : null;
 
     return this.listingMutex.runExclusive(async () => {
       const { productId, tokenAddress } = await this.resolveTrancheContext(
@@ -219,102 +282,143 @@ export class ListingService {
         dto.productId,
       );
 
-      return this.listingRepo.manager.transaction(async (manager) => {
-        const staleQuery = manager
-          .createQueryBuilder()
-          .delete()
-          .from(SecondaryMarketListing)
-          .where(
-            'sellerId = :sellerId AND assetId = :assetId AND status = :status AND createdAt < :threshold',
-            {
-              sellerId,
-              assetId: dto.assetId,
-              status: ListingStatus.PENDING,
-              threshold: new Date(Date.now() - 10 * 60 * 1000),
-            },
-          )
-          .andWhere('id NOT IN (SELECT "listingId" FROM "trades")');
+      try {
+        return await this.listingRepo.manager.transaction(async (manager) => {
+          if (idempotencyKey) {
+            const existingByKey = await manager.findOne(
+              SecondaryMarketListing,
+              {
+                where: { sellerId, idempotencyKey },
+                lock: { mode: 'pessimistic_write' },
+              },
+            );
+            if (existingByKey) {
+              return {
+                listingId: existingByKey.id,
+                productId: existingByKey.productId,
+                tokenAddress: existingByKey.tokenAddress,
+                idempotentReplay: true,
+              };
+            }
+          }
 
-        if (productId) {
-          staleQuery.andWhere('"productId" = :productId', { productId });
-        }
-        await staleQuery.execute();
+          const staleQuery = manager
+            .createQueryBuilder()
+            .delete()
+            .from(SecondaryMarketListing)
+            .where(
+              'sellerId = :sellerId AND assetId = :assetId AND status = :status AND createdAt < :threshold',
+              {
+                sellerId,
+                assetId: dto.assetId,
+                status: ListingStatus.PENDING,
+                threshold: new Date(Date.now() - 10 * 60 * 1000),
+              },
+            )
+            .andWhere('id NOT IN (SELECT "listingId" FROM "trades")');
 
-        const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
-          sellerId,
-          dto.assetId,
-        );
+          if (productId) {
+            staleQuery.andWhere('"productId" = :productId', { productId });
+          }
+          await staleQuery.execute();
 
-        const whereClause: FindOptionsWhere<SecondaryMarketListing>[] =
-          productId
-            ? [
-                {
-                  sellerId,
-                  assetId: dto.assetId,
-                  productId,
-                  status: ListingStatus.ACTIVE,
-                },
-                {
-                  sellerId,
-                  assetId: dto.assetId,
-                  productId,
-                  status: ListingStatus.PENDING,
-                },
-              ]
-            : [
-                {
-                  sellerId,
-                  assetId: dto.assetId,
-                  status: ListingStatus.ACTIVE,
-                },
-                {
-                  sellerId,
-                  assetId: dto.assetId,
-                  status: ListingStatus.PENDING,
-                },
-              ];
-
-        const existingListings = await manager.find(SecondaryMarketListing, {
-          where: whereClause,
-          lock: { mode: 'pessimistic_write' },
-        });
-
-        const reservedUnits = existingListings.reduce(
-          (sum, l) => sum + Number(l.unitsForSale),
-          0,
-        );
-
-        const availableUnits = Number(ownedUnits) - reservedUnits;
-
-        if (Number(dto.unitsForSale) <= 0) {
-          throw new BadRequestException(
-            'Units for sale must be greater than zero.',
+          const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
+            sellerId,
+            dto.assetId,
           );
-        }
 
-        if (Number(dto.unitsForSale) > availableUnits) {
-          throw new BadRequestException(
-            `Insufficient available units. You own ${ownedUnits}, but have ${reservedUnits} units already listed or pending.`,
+          const whereClause: FindOptionsWhere<SecondaryMarketListing>[] =
+            productId
+              ? [
+                  {
+                    sellerId,
+                    assetId: dto.assetId,
+                    productId,
+                    status: ListingStatus.ACTIVE,
+                  },
+                  {
+                    sellerId,
+                    assetId: dto.assetId,
+                    productId,
+                    status: ListingStatus.PENDING,
+                  },
+                ]
+              : [
+                  {
+                    sellerId,
+                    assetId: dto.assetId,
+                    status: ListingStatus.ACTIVE,
+                  },
+                  {
+                    sellerId,
+                    assetId: dto.assetId,
+                    status: ListingStatus.PENDING,
+                  },
+                ];
+
+          const existingListings = await manager.find(SecondaryMarketListing, {
+            where: whereClause,
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          const reservedUnits = existingListings.reduce(
+            (sum, l) => sum + Number(l.unitsForSale),
+            0,
           );
-        }
 
-        const listingId = crypto.randomUUID();
-        const listing = manager.create(SecondaryMarketListing, {
-          id: listingId,
-          sellerId,
-          assetId: dto.assetId,
-          productId,
-          tokenAddress,
-          unitsForSale: dto.unitsForSale,
-          pricePerUnit: dto.pricePerUnit,
-          expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
-          status: ListingStatus.PENDING,
-          blockchainStatus: 'PENDING',
+          const availableUnits = Number(ownedUnits) - reservedUnits;
+
+          if (Number(dto.unitsForSale) <= 0) {
+            throw new BadRequestException(
+              'Units for sale must be greater than zero.',
+            );
+          }
+
+          if (Number(dto.unitsForSale) > availableUnits) {
+            throw new BadRequestException(
+              `Insufficient available units. You own ${ownedUnits}, but have ${reservedUnits} units already listed or pending.`,
+            );
+          }
+
+          const listingId = crypto.randomUUID();
+          const listing = manager.create(SecondaryMarketListing, {
+            id: listingId,
+            sellerId,
+            assetId: dto.assetId,
+            productId,
+            tokenAddress,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            unitsForSale: dto.unitsForSale,
+            pricePerUnit: dto.pricePerUnit,
+            expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
+            status: ListingStatus.PENDING,
+            blockchainStatus: 'PENDING',
+          });
+
+          await manager.save(SecondaryMarketListing, listing);
+          return {
+            listingId,
+            productId,
+            tokenAddress,
+            idempotentReplay: false,
+          };
         });
-
-        await manager.save(SecondaryMarketListing, listing);
-        return { listingId, productId, tokenAddress };
-      });
+      } catch (error: unknown) {
+        if (idempotencyKey && this.isPgUniqueViolation(error)) {
+          const existingByKey = await this.listingRepo.findOne({
+            where: { sellerId, idempotencyKey },
+          });
+          if (existingByKey) {
+            return {
+              listingId: existingByKey.id,
+              productId: existingByKey.productId,
+              tokenAddress: existingByKey.tokenAddress,
+              idempotentReplay: true,
+            };
+          }
+        }
+        throw error;
+      }
     });
   }
 
@@ -324,14 +428,28 @@ export class ListingService {
     txHash?: string,
   ): Promise<SecondaryMarketListing> {
     await this.assertSellerWhitelisted(userId);
+    const normalizedTxHash = txHash ? txHash.trim().toLowerCase() : undefined;
 
     return this.listingMutex.runExclusive(async () => {
+      if (normalizedTxHash) {
+        const existingByHash = await this.listingRepo.findOne({
+          where: { txHash: normalizedTxHash },
+        });
+        if (existingByHash && existingByHash.id !== listingId) {
+          throw new ConflictException(
+            'Transaction hash is already associated with another listing.',
+          );
+        }
+      }
+
       const isActive = await this.blockchainService.isListingActive(listingId);
       if (!isActive) {
         throw new BadRequestException(
           'Listing not found or not active on-chain.',
         );
       }
+
+      let wasAlreadyConfirmed = false;
 
       const savedListing = await this.listingRepo.manager.transaction(
         async (manager: EntityManager) => {
@@ -350,6 +468,28 @@ export class ListingService {
             );
           }
 
+          if (
+            lockedListing.status === ListingStatus.ACTIVE &&
+            lockedListing.blockchainStatus === 'CONFIRMED' &&
+            (!normalizedTxHash ||
+              lockedListing.txHash?.toLowerCase() === normalizedTxHash)
+          ) {
+            wasAlreadyConfirmed = true;
+            return lockedListing;
+          }
+
+          if (lockedListing.status === ListingStatus.SOLD) {
+            throw new ConflictException('Listing has already been sold.');
+          }
+          if (
+            lockedListing.status === ListingStatus.CANCELLED ||
+            lockedListing.blockchainStatus === 'CANCELLED'
+          ) {
+            throw new ConflictException(
+              'Listing has been cancelled and cannot be confirmed.',
+            );
+          }
+
           if (!lockedListing.productId) {
             const resolved = await this.resolveTrancheContext(
               lockedListing.assetId,
@@ -361,8 +501,8 @@ export class ListingService {
 
           lockedListing.status = ListingStatus.ACTIVE;
           lockedListing.blockchainStatus = 'CONFIRMED';
-          if (txHash) {
-            lockedListing.txHash = txHash;
+          if (normalizedTxHash) {
+            lockedListing.txHash = normalizedTxHash;
           }
 
           return manager.save(SecondaryMarketListing, lockedListing);
@@ -374,22 +514,24 @@ export class ListingService {
         relations: ['asset', 'product'],
       });
 
-      try {
-        await this.notificationOrchestrator.buildAndSave(
-          savedListing.sellerId,
-          'listing.confirmed',
-          {
-            title: 'Listing Confirmed',
-            message: `Your listing for "${hydrated?.asset?.title || 'Asset'}" has been confirmed on-chain.`,
-            listingId: savedListing.id,
-            productId: savedListing.productId,
-            timestamp: new Date(),
-          },
-        );
-      } catch (err: unknown) {
-        this.logger.error(
-          `Failed to send listing confirmation notification: ${this.formatError(err)}`,
-        );
+      if (!wasAlreadyConfirmed) {
+        try {
+          await this.notificationOrchestrator.buildAndSave(
+            savedListing.sellerId,
+            'listing.confirmed',
+            {
+              title: 'Listing Confirmed',
+              message: `Your listing for "${hydrated?.asset?.title || 'Asset'}" has been confirmed on-chain.`,
+              listingId: savedListing.id,
+              productId: savedListing.productId,
+              timestamp: new Date(),
+            },
+          );
+        } catch (err: unknown) {
+          this.logger.error(
+            `Failed to send listing confirmation notification: ${this.formatError(err)}`,
+          );
+        }
       }
 
       return hydrated || savedListing;
@@ -434,38 +576,90 @@ export class ListingService {
   }
 
   async cancelListing(listingId: string, userId: string): Promise<void> {
-    const listing = await this.listingRepo.findOne({
-      where: { id: listingId, sellerId: userId },
-      relations: ['asset', 'product'],
-    });
-    if (!listing) throw new NotFoundException('Listing not found');
-
-    try {
-      await this.listingRepo.delete({ id: listingId });
-      this.logger.log(`Listing ${listingId} successfully removed from DB.`);
-
+    return this.listingMutex.runExclusive(async () => {
       try {
-        await this.notificationOrchestrator.buildAndSave(
-          userId,
-          'listing.cancelled',
-          {
-            title: 'Listing Cancelled',
-            message: `Your listing for "${listing.asset?.title || 'Asset'}" has been cancelled successfully.`,
-            listingId,
-            productId: listing.productId,
-            timestamp: new Date(),
+        const result = await this.listingRepo.manager.transaction(
+          async (manager) => {
+            const listing = await manager.findOne(SecondaryMarketListing, {
+              where: { id: listingId },
+              lock: { mode: 'pessimistic_write' },
+            });
+
+            if (!listing) {
+              throw new NotFoundException('Listing not found');
+            }
+            if (listing.sellerId !== userId) {
+              throw new ForbiddenException(
+                'Not authorized to cancel this listing.',
+              );
+            }
+            if (listing.status === ListingStatus.SOLD) {
+              throw new ConflictException(
+                'Cannot cancel a listing that has already been sold.',
+              );
+            }
+
+            const alreadyCancelled =
+              listing.status === ListingStatus.CANCELLED &&
+              listing.blockchainStatus === 'CANCELLED';
+
+            if (!alreadyCancelled) {
+              await manager.update(
+                SecondaryMarketListing,
+                { id: listingId },
+                {
+                  status: ListingStatus.CANCELLED,
+                  blockchainStatus: 'CANCELLED',
+                },
+              );
+            }
+
+            const asset = await manager.findOne(Asset, {
+              where: { id: listing.assetId },
+            });
+
+            return {
+              alreadyCancelled,
+              assetTitle: asset?.title || 'Asset',
+              productId: listing.productId,
+            };
           },
         );
-      } catch (err: unknown) {
+
+        this.logger.log(`Listing ${listingId} marked CANCELLED.`);
+
+        if (!result.alreadyCancelled) {
+          try {
+            await this.notificationOrchestrator.buildAndSave(
+              userId,
+              'listing.cancelled',
+              {
+                title: 'Listing Cancelled',
+                message: `Your listing for "${result.assetTitle}" has been cancelled successfully.`,
+                listingId,
+                productId: result.productId,
+                timestamp: new Date(),
+              },
+            );
+          } catch (err: unknown) {
+            this.logger.error(
+              `Failed to send listing cancellation notification: ${this.formatError(err)}`,
+            );
+          }
+        }
+      } catch (error: unknown) {
+        if (
+          error instanceof NotFoundException ||
+          error instanceof ForbiddenException ||
+          error instanceof ConflictException
+        ) {
+          throw error;
+        }
         this.logger.error(
-          `Failed to send listing cancellation notification: ${this.formatError(err)}`,
+          `Failed to cancel listing ${listingId}: ${this.formatError(error)}`,
         );
+        throw new InternalServerErrorException('Database cancellation failed.');
       }
-    } catch (error: unknown) {
-      this.logger.error(
-        `Failed to delete listing ${listingId}: ${this.formatError(error)}`,
-      );
-      throw new InternalServerErrorException('Database deletion failed.');
-    }
+    });
   }
 }

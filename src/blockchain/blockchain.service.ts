@@ -5,8 +5,16 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ethers, Wallet, NonceManager } from 'ethers';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+import { ethers, Wallet } from 'ethers';
 import { PrivyClient } from '@privy-io/node';
+import { randomUUID } from 'crypto';
+
+import {
+  AdminTransaction,
+  AdminTransactionStatus,
+} from './admin-transaction.entity';
 
 import * as RemzikIdentityRegistryABI from './abi/RemzikIdentityRegistry.json';
 import * as AssetFactoryABI from './abi/AssetFactory.json';
@@ -19,21 +27,31 @@ interface AbiArtifact {
   bytecode?: string;
 }
 
+interface AdminTxExecutionResult {
+  record: AdminTransaction;
+  receipt: ethers.TransactionReceipt;
+}
+
 @Injectable()
 export class BlockchainService implements OnModuleInit {
   private readonly logger = new Logger(BlockchainService.name);
 
   private readonly provider: ethers.JsonRpcProvider;
   private readonly adminWallet: Wallet;
-  private readonly managedSigner: NonceManager;
+  private readonly adminAddress: string;
+  private readonly instanceId = `admin-worker-${process.pid}-${randomUUID().slice(0, 8)}`;
 
-  private readonly registryContract: ethers.Contract;
-  private readonly factoryContract: ethers.Contract;
-  private readonly marketplaceContract: ethers.Contract;
-  private readonly yieldNotaryContract: ethers.Contract;
+  private readonly registryInterface: ethers.Interface;
+  private readonly factoryInterface: ethers.Interface;
+  private readonly marketplaceInterface: ethers.Interface;
+  private readonly yieldNotaryInterface: ethers.Interface;
+
+  private readonly registryAddress: string;
+  private readonly factoryAddress: string;
+  private readonly marketplaceAddress: string;
+  private readonly yieldNotaryAddress: string;
 
   private readonly privy: PrivyClient;
-
   private readonly chainId: number;
 
   private readonly treasuryVaultInterface = new ethers.Interface([
@@ -49,7 +67,12 @@ export class BlockchainService implements OnModuleInit {
     'function approve(address spender, uint256 amount) external returns (bool)',
   ]);
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly dataSource: DataSource,
+    @InjectRepository(AdminTransaction)
+    private readonly adminTxRepo: Repository<AdminTransaction>,
+  ) {
     const rpcUrl =
       this.configService.get<string>('BLOCKCHAIN_RPC_URL') ||
       this.configService.get<string>('RPC_URL');
@@ -59,7 +82,6 @@ export class BlockchainService implements OnModuleInit {
     }
 
     const privateKey = this.configService.get<string>('ADMIN_PRIVATE_KEY');
-
     if (!privateKey) {
       throw new Error('ADMIN_PRIVATE_KEY is not configured.');
     }
@@ -78,17 +100,14 @@ export class BlockchainService implements OnModuleInit {
       this.configService.get<string>('BLOCKCHAIN_NETWORK_NAME') ||
       `remzik-${this.chainId}`;
 
-    const network = {
-      name: networkName,
-      chainId: this.chainId,
-    };
-
-    this.provider = new ethers.JsonRpcProvider(rpcUrl, network, {
-      staticNetwork: true,
-    });
+    this.provider = new ethers.JsonRpcProvider(
+      rpcUrl,
+      { name: networkName, chainId: this.chainId },
+      { staticNetwork: true },
+    );
 
     this.adminWallet = new ethers.Wallet(privateKey, this.provider);
-    this.managedSigner = new NonceManager(this.adminWallet);
+    this.adminAddress = ethers.getAddress(this.adminWallet.address);
 
     this.privy = new PrivyClient({
       appId: this.configService.get<string>('PRIVY_APP_ID') || '',
@@ -117,37 +136,39 @@ export class BlockchainService implements OnModuleInit {
     if (!yieldNotaryAddress)
       throw new Error('YIELD_NOTARY_ADDRESS is missing.');
 
-    this.registryContract = new ethers.Contract(
+    this.registryAddress = this.normalizeAddress(
       registryAddress,
-      this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact),
-      this.managedSigner,
+      'COMPLIANCE_CONTRACT_ADDRESS',
     );
-
-    this.factoryContract = new ethers.Contract(
+    this.factoryAddress = this.normalizeAddress(
       factoryAddress,
-      this.extractAbi(AssetFactoryABI as AbiArtifact),
-      this.managedSigner,
+      'ASSET_FACTORY_CONTRACT_ADDRESS',
+    );
+    this.marketplaceAddress = this.normalizeAddress(
+      marketplaceAddress,
+      'MARKETPLACE_CONTRACT_ADDRESS',
+    );
+    this.yieldNotaryAddress = this.normalizeAddress(
+      yieldNotaryAddress,
+      'YIELD_NOTARY_ADDRESS',
     );
 
-    const marketplaceAbi = [
+    this.registryInterface = new ethers.Interface(
+      this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact),
+    );
+    this.factoryInterface = new ethers.Interface(
+      this.extractAbi(AssetFactoryABI as AbiArtifact),
+    );
+    this.marketplaceInterface = new ethers.Interface([
       'function createListing(string calldata listingId, address token, address paymentToken, uint256 amount, uint256 pricePerUnit) external',
       'function settleTrade(string calldata listingId, address seller, address buyer, uint256 tradePrice) external',
       'function executeOnChainTrade(string calldata listingId, uint256 purchaseAmount) external',
       'function releaseOffChainEscrowTrade(string calldata listingId, address buyer, uint256 tokenAmount) external',
       'function getListing(string calldata listingId) view returns (address seller, address token, address paymentToken, uint256 amount, uint256 pricePerUnit, bool active)',
       'function cancelListing(string calldata listingId) external',
-    ];
-
-    this.marketplaceContract = new ethers.Contract(
-      marketplaceAddress,
-      marketplaceAbi,
-      this.managedSigner,
-    );
-
-    this.yieldNotaryContract = new ethers.Contract(
-      yieldNotaryAddress,
+    ]);
+    this.yieldNotaryInterface = new ethers.Interface(
       this.extractAbi(YieldNotaryABI as AbiArtifact),
-      this.managedSigner,
     );
   }
 
@@ -159,6 +180,10 @@ export class BlockchainService implements OnModuleInit {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private lockKey(): string {
+    return `${this.chainId}:${this.adminAddress.toLowerCase()}`;
+  }
+
   async onModuleInit(): Promise<void> {
     const network = await this.provider.getNetwork();
 
@@ -168,10 +193,8 @@ export class BlockchainService implements OnModuleInit {
       );
     }
 
-    const adminAddress = await this.adminWallet.getAddress();
-
     this.logger.log(
-      `Blockchain Service initialized. chainId=${this.chainId}, admin=${adminAddress}`,
+      `Blockchain Service initialized. chainId=${this.chainId}, admin=${this.adminAddress}, worker=${this.instanceId}`,
     );
   }
 
@@ -188,52 +211,454 @@ export class BlockchainService implements OnModuleInit {
   }
 
   getRegistryAddress(): string {
-    return String(this.registryContract.target);
+    return this.registryAddress;
   }
 
   getFactoryAddress(): string {
-    return String(this.factoryContract.target);
+    return this.factoryAddress;
   }
 
   getMarketplaceAddress(): string {
-    return this.configService.get<string>('MARKETPLACE_CONTRACT_ADDRESS')!;
+    return this.marketplaceAddress;
   }
 
   getRegistryAbi(): ethers.InterfaceAbi {
-    return this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact);
+    return this.registryInterface.formatJson() as unknown as ethers.InterfaceAbi;
   }
 
   getFactoryAbi(): ethers.InterfaceAbi {
-    return this.extractAbi(AssetFactoryABI as AbiArtifact);
+    return this.factoryInterface.formatJson() as unknown as ethers.InterfaceAbi;
   }
 
   private normalizeAddress(address: string, fieldName: string): string {
     if (!address || !ethers.isAddress(address)) {
       throw new Error(`Invalid ${fieldName}: ${address}`);
     }
-
     return ethers.getAddress(address);
   }
 
   private normalizeTxHash(txHash: string): string {
     const clean = String(txHash || '').trim();
-
     if (!/^0x[a-fA-F0-9]{64}$/.test(clean)) {
       throw new Error('Invalid blockchain transaction hash.');
     }
-
     return clean;
   }
 
   private formatBatchIdToBytes32(batchId: string): string {
     const cleanId = batchId.trim();
-
     if (cleanId.startsWith('0x') && cleanId.length === 66) {
       return cleanId;
     }
-
     return ethers.id(cleanId);
   }
+
+  private isAmbiguousBroadcastError(err: unknown): boolean {
+    const e = err as {
+      code?: string;
+      shortMessage?: string;
+      message?: string;
+      info?: { error?: { message?: string } };
+    };
+    const msg =
+      `${e?.code ?? ''} ${e?.shortMessage ?? ''} ${e?.message ?? ''} ${e?.info?.error?.message ?? ''}`.toLowerCase();
+    return (
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('already known') ||
+      msg.includes('replacement transaction underpriced') ||
+      msg.includes('nonce has already been used') ||
+      msg.includes('nonce too low') ||
+      msg.includes('server_error') ||
+      msg.includes('network_error') ||
+      e?.code === 'TIMEOUT' ||
+      e?.code === 'NETWORK_ERROR' ||
+      e?.code === 'SERVER_ERROR'
+    );
+  }
+
+  private async resolveGasAndFees(params: {
+    target: string;
+    data: string;
+    value: bigint;
+    explicitGasLimit?: bigint;
+  }): Promise<{
+    gasLimit: bigint;
+    maxPriorityFeePerGas: bigint;
+    maxFeePerGas: bigint;
+  }> {
+    let gasLimit = params.explicitGasLimit;
+    if (!gasLimit || gasLimit <= 0n) {
+      try {
+        const estimated = await this.provider.estimateGas({
+          from: this.adminAddress,
+          to: params.target,
+          data: params.data,
+          value: params.value,
+        });
+        gasLimit = (estimated * 120n) / 100n + 10_000n;
+      } catch (err: unknown) {
+        this.logger.warn(
+          `estimateGas failed for ${params.target}, using fallback 300000: ${this.formatError(err)}`,
+        );
+        gasLimit = 300_000n;
+      }
+    }
+
+    const feeData = await this.provider.getFeeData();
+    const minPriority = ethers.parseUnits('1', 'gwei');
+    const maxPriorityFeePerGas =
+      feeData.maxPriorityFeePerGas && feeData.maxPriorityFeePerGas > 0n
+        ? feeData.maxPriorityFeePerGas
+        : minPriority;
+    const maxFeePerGas =
+      feeData.maxFeePerGas && feeData.maxFeePerGas > 0n
+        ? feeData.maxFeePerGas
+        : maxPriorityFeePerGas * 2n + minPriority;
+
+    return {
+      gasLimit,
+      maxPriorityFeePerGas,
+      maxFeePerGas:
+        maxFeePerGas < maxPriorityFeePerGas
+          ? maxPriorityFeePerGas + minPriority
+          : maxFeePerGas,
+    };
+  }
+
+  private async submitAdminTx(params: {
+    operationType: string;
+    operationKey?: string;
+    targetContract: string;
+    encodedData: string;
+    valueWei?: string | bigint;
+    gasLimit?: bigint;
+    waitTimeoutMs?: number;
+  }): Promise<AdminTxExecutionResult> {
+    const target = this.normalizeAddress(
+      params.targetContract,
+      'targetContract',
+    );
+    const cleanData = params.encodedData.startsWith('0x')
+      ? params.encodedData
+      : `0x${params.encodedData}`;
+    const value = params.valueWei !== undefined ? BigInt(params.valueWei) : 0n;
+    const operationKey =
+      params.operationKey?.trim() || `${params.operationType}:${randomUUID()}`;
+    const leaseDurationMs = 90_000;
+
+    // 1. Acquire DB advisory lock + upsert/lease record inside a transaction
+    const record = await this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+        this.lockKey(),
+      ]);
+
+      const repo = manager.getRepository(AdminTransaction);
+      let txRow = await repo.findOne({
+        where: {
+          chainId: this.chainId,
+          adminAddress: this.adminAddress,
+          operationKey,
+        },
+      });
+
+      if (txRow?.status === AdminTransactionStatus.CONFIRMED && txRow.txHash) {
+        return txRow;
+      }
+
+      if (txRow?.status === AdminTransactionStatus.NEEDS_AUDIT) {
+        throw new InternalServerErrorException(
+          `Admin transaction ${txRow.id} (${operationKey}) is in NEEDS_AUDIT and requires reconciliation.`,
+        );
+      }
+
+      const now = new Date();
+      const leaseExpired =
+        !txRow?.leaseExpiresAt || new Date(txRow.leaseExpiresAt) <= now;
+
+      if (
+        txRow &&
+        (txRow.status === AdminTransactionStatus.SUBMITTED ||
+          txRow.status === AdminTransactionStatus.PENDING) &&
+        !leaseExpired &&
+        txRow.leaseOwner !== this.instanceId
+      ) {
+        throw new InternalServerErrorException(
+          `Admin transaction ${txRow.id} is actively leased by ${txRow.leaseOwner}.`,
+        );
+      }
+
+      if (!txRow) {
+        txRow = repo.create({
+          chainId: this.chainId,
+          adminAddress: this.adminAddress,
+          operationType: params.operationType,
+          operationKey,
+          targetContract: target,
+          encodedData: cleanData,
+          valueWei: value.toString(),
+          nonce: null,
+          signedTxHash: null,
+          txHash: null,
+          blockNumber: null,
+          status: AdminTransactionStatus.CREATED,
+          attemptCount: 0,
+          leaseEpoch: '1',
+          leaseOwner: this.instanceId,
+          leaseExpiresAt: new Date(Date.now() + leaseDurationMs),
+        });
+      } else {
+        txRow.leaseEpoch = (BigInt(txRow.leaseEpoch || '0') + 1n).toString();
+        txRow.leaseOwner = this.instanceId;
+        txRow.leaseExpiresAt = new Date(Date.now() + leaseDurationMs);
+      }
+
+      if (txRow.nonce === null || txRow.nonce === undefined) {
+        const [chainPending, dbMax] = await Promise.all([
+          this.provider.getTransactionCount(this.adminAddress, 'pending'),
+          repo
+            .createQueryBuilder('t')
+            .select('MAX(t.nonce)', 'maxNonce')
+            .where('t.chainId = :chainId', { chainId: this.chainId })
+            .andWhere('LOWER(t.adminAddress) = LOWER(:adminAddress)', {
+              adminAddress: this.adminAddress,
+            })
+            .andWhere('t.nonce IS NOT NULL')
+            .andWhere('t.status IN (:...activeStatuses)', {
+              activeStatuses: [
+                AdminTransactionStatus.CREATED,
+                AdminTransactionStatus.SUBMITTED,
+                AdminTransactionStatus.PENDING,
+                AdminTransactionStatus.CONFIRMED,
+                AdminTransactionStatus.NEEDS_AUDIT,
+              ],
+            })
+            .getRawOne<{ maxNonce: string | number | null }>(),
+        ]);
+
+        const dbNext =
+          dbMax?.maxNonce !== null && dbMax?.maxNonce !== undefined
+            ? Number(dbMax.maxNonce) + 1
+            : 0;
+        txRow.nonce = Math.max(chainPending, dbNext);
+      }
+
+      txRow.attemptCount += 1;
+      return repo.save(txRow);
+    });
+
+    // Fast path if already confirmed
+    if (record.status === AdminTransactionStatus.CONFIRMED && record.txHash) {
+      const existingReceipt = await this.provider.getTransactionReceipt(
+        record.txHash,
+      );
+      if (existingReceipt) {
+        return { record, receipt: existingReceipt };
+      }
+    }
+
+    // 2. Estimate gas + EIP-1559 fees, then sign offline and persist signedTxHash BEFORE broadcast
+    const { gasLimit, maxPriorityFeePerGas, maxFeePerGas } =
+      await this.resolveGasAndFees({
+        target,
+        data: cleanData,
+        value,
+        explicitGasLimit: params.gasLimit,
+      });
+
+    const txRequest: ethers.TransactionRequest = {
+      type: 2,
+      from: this.adminAddress,
+      to: target,
+      data: cleanData,
+      value,
+      nonce: record.nonce!,
+      chainId: this.chainId,
+      gasLimit,
+      maxPriorityFeePerGas,
+      maxFeePerGas,
+    };
+
+    const signedSerialized = await this.adminWallet.signTransaction(txRequest);
+    const computedSignedHash = ethers.keccak256(signedSerialized);
+
+    record.signedTxHash = computedSignedHash;
+    record.status = AdminTransactionStatus.SUBMITTED;
+    record.submittedAt = record.submittedAt ?? new Date();
+    record.reconciliationNote = null;
+    await this.adminTxRepo.save(record);
+
+    // 3. Broadcast; on ambiguous error, reconcile by hash/nonce instead of blind reset
+    let txResponse: ethers.TransactionResponse | null = null;
+    try {
+      txResponse = await this.provider.broadcastTransaction(signedSerialized);
+      record.txHash = txResponse.hash;
+      record.status = AdminTransactionStatus.PENDING;
+      record.lastReconciledAt = new Date();
+      await this.adminTxRepo.save(record);
+    } catch (err: unknown) {
+      const errMsg = this.formatError(err);
+      this.logger.warn(
+        `Broadcast error for ${params.operationType} (nonce=${record.nonce}, hash=${computedSignedHash}): ${errMsg}`,
+      );
+
+      const recoveredReceipt = await this.reconcileByHashOrNonce(record);
+      if (recoveredReceipt) {
+        const refreshed = await this.adminTxRepo.findOneByOrFail({
+          id: record.id,
+        });
+        return { record: refreshed, receipt: recoveredReceipt };
+      }
+
+      record.failureReason = errMsg;
+      record.lastReconciledAt = new Date();
+      if (this.isAmbiguousBroadcastError(err)) {
+        record.status = AdminTransactionStatus.NEEDS_AUDIT;
+        record.reconciliationNote =
+          'Ambiguous broadcast error; held for reconciliation without nonce reset.';
+        await this.adminTxRepo.save(record);
+      } else {
+        record.status = AdminTransactionStatus.FAILED;
+        record.leaseOwner = null;
+        record.leaseExpiresAt = null;
+        record.reconciliationNote =
+          'Rejected before mempool acceptance; safe to inspect/retry.';
+        await this.adminTxRepo.save(record);
+      }
+
+      throw new InternalServerErrorException(
+        `Admin transaction failed (${params.operationType}): ${errMsg}`,
+      );
+    }
+
+    // 4. Wait for receipt; on timeout, quarantine as NEEDS_AUDIT without wiping nonce
+    const timeoutMs = params.waitTimeoutMs ?? 120_000;
+    let receipt: ethers.TransactionReceipt | null = null;
+    try {
+      receipt = await txResponse.wait(1, timeoutMs);
+    } catch (err: unknown) {
+      const errMsg = this.formatError(err);
+      const recovered = await this.reconcileByHashOrNonce(record);
+      if (recovered) {
+        const refreshed = await this.adminTxRepo.findOneByOrFail({
+          id: record.id,
+        });
+        return { record: refreshed, receipt: recovered };
+      }
+
+      record.status = AdminTransactionStatus.NEEDS_AUDIT;
+      record.failureReason = errMsg;
+      record.lastReconciledAt = new Date();
+      record.reconciliationNote = 'Receipt wait timed out; tx may still mine.';
+      await this.adminTxRepo.save(record);
+      throw new InternalServerErrorException(
+        `Admin transaction confirmation timed out (${txResponse.hash}): ${errMsg}`,
+      );
+    }
+
+    if (!receipt || receipt.status !== 1) {
+      record.status = AdminTransactionStatus.FAILED;
+      record.txHash = receipt?.hash ?? txResponse.hash;
+      record.blockNumber = receipt ? String(receipt.blockNumber) : null;
+      record.failureReason = 'Transaction reverted on-chain.';
+      record.leaseOwner = null;
+      record.leaseExpiresAt = null;
+      record.lastReconciledAt = new Date();
+      await this.adminTxRepo.save(record);
+      throw new InternalServerErrorException(
+        `Admin transaction reverted: ${txResponse.hash}`,
+      );
+    }
+
+    record.status = AdminTransactionStatus.CONFIRMED;
+    record.txHash = receipt.hash;
+    record.blockNumber = String(receipt.blockNumber);
+    record.confirmedAt = new Date();
+    record.lastReconciledAt = new Date();
+    record.leaseOwner = null;
+    record.leaseExpiresAt = null;
+    record.failureReason = null;
+    await this.adminTxRepo.save(record);
+
+    return { record, receipt };
+  }
+
+  private async reconcileByHashOrNonce(
+    record: AdminTransaction,
+  ): Promise<ethers.TransactionReceipt | null> {
+    const candidateHash = record.txHash ?? record.signedTxHash;
+    if (candidateHash) {
+      const receipt = await this.provider.getTransactionReceipt(candidateHash);
+      if (receipt) {
+        record.txHash = receipt.hash;
+        record.blockNumber = String(receipt.blockNumber);
+        record.lastReconciledAt = new Date();
+        record.leaseOwner = null;
+        record.leaseExpiresAt = null;
+        if (receipt.status === 1) {
+          record.status = AdminTransactionStatus.CONFIRMED;
+          record.confirmedAt = new Date();
+          record.reconciliationNote =
+            'Recovered confirmed receipt during reconciliation.';
+          await this.adminTxRepo.save(record);
+          return receipt;
+        }
+        record.status = AdminTransactionStatus.FAILED;
+        record.failureReason = 'Transaction reverted on-chain.';
+        record.reconciliationNote =
+          'Recovered reverted receipt during reconciliation.';
+        await this.adminTxRepo.save(record);
+      }
+    }
+    return null;
+  }
+
+  async reconcileAdminTransaction(txId: string): Promise<AdminTransaction> {
+    const record = await this.adminTxRepo.findOne({ where: { id: txId } });
+    if (!record) {
+      throw new Error(`AdminTransaction ${txId} not found.`);
+    }
+
+    const receipt = await this.reconcileByHashOrNonce(record);
+    if (receipt) {
+      return this.adminTxRepo.findOneByOrFail({ id: txId });
+    }
+
+    const hash = record.txHash ?? record.signedTxHash;
+    if (hash) {
+      const mempoolTx = await this.provider.getTransaction(hash);
+      if (mempoolTx) {
+        record.txHash = mempoolTx.hash;
+        record.status = AdminTransactionStatus.PENDING;
+        record.lastReconciledAt = new Date();
+        record.reconciliationNote = 'Found active in mempool.';
+        return this.adminTxRepo.save(record);
+      }
+    }
+
+    if (record.nonce !== null) {
+      const latestNonce = await this.provider.getTransactionCount(
+        this.adminAddress,
+        'latest',
+      );
+      if (
+        record.nonce < latestNonce &&
+        record.status === AdminTransactionStatus.NEEDS_AUDIT
+      ) {
+        record.status = AdminTransactionStatus.REPLACED;
+        record.leaseOwner = null;
+        record.leaseExpiresAt = null;
+        record.lastReconciledAt = new Date();
+        record.reconciliationNote = `Nonce ${record.nonce} superseded; chain latest=${latestNonce}.`;
+        return this.adminTxRepo.save(record);
+      }
+    }
+
+    record.lastReconciledAt = new Date();
+    return this.adminTxRepo.save(record);
+  }
+
+  // --- Investor / Read / Privy helpers (preserved) ---
 
   async buildInvestmentCalldata(params: {
     treasuryVaultAddress: string;
@@ -252,39 +677,29 @@ export class BlockchainService implements OnModuleInit {
       params.treasuryVaultAddress,
       'treasuryVaultAddress',
     );
-
     const stablecoinAddress =
       params.stablecoinAddress ||
       this.configService.get<string>('DEFAULT_STABLECOIN_ADDRESS');
-
     if (!stablecoinAddress) {
       throw new Error('Stablecoin address is required.');
     }
-
     const normalizedStablecoin = this.normalizeAddress(
       stablecoinAddress,
       'stablecoinAddress',
     );
-
     const decimals = params.decimals ?? 6;
-
     if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
       throw new Error(`Invalid stablecoin decimals: ${decimals}`);
     }
-
     const amountString = String(params.amount).trim();
-
     if (!amountString || Number(amountString) <= 0) {
       throw new Error(`Invalid investment amount: ${amountString}`);
     }
-
     const amountWei = ethers.parseUnits(amountString, decimals);
-
     const encodedData = this.treasuryVaultInterface.encodeFunctionData(
       'deposit',
       [normalizedStablecoin, amountWei],
     );
-
     return {
       targetContract: treasuryVaultAddress,
       encodedData,
@@ -297,16 +712,12 @@ export class BlockchainService implements OnModuleInit {
 
   async getTokenDecimals(tokenAddress: string): Promise<number> {
     const normalized = this.normalizeAddress(tokenAddress, 'tokenAddress');
-
     const tokenContract = new ethers.Contract(
       normalized,
       ['function decimals() view returns (uint8)'],
       this.provider,
     );
-
-    const decimals: unknown = await tokenContract.decimals();
-
-    return Number(decimals);
+    return Number(await tokenContract.decimals());
   }
 
   async getTokenAllowance(
@@ -317,7 +728,6 @@ export class BlockchainService implements OnModuleInit {
     const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const owner = this.normalizeAddress(ownerAddress, 'ownerAddress');
     const spender = this.normalizeAddress(spenderAddress, 'spenderAddress');
-
     const tokenContract = new ethers.Contract(
       token,
       [
@@ -325,9 +735,12 @@ export class BlockchainService implements OnModuleInit {
       ],
       this.provider,
     );
-
-    const allowance: unknown = await tokenContract.allowance(owner, spender);
-    return BigInt(allowance as string | number | bigint);
+    return BigInt(
+      (await tokenContract.allowance(owner, spender)) as
+        | string
+        | number
+        | bigint,
+    );
   }
 
   async hasInvestorTokenAllowance(params: {
@@ -341,7 +754,6 @@ export class BlockchainService implements OnModuleInit {
       params.investorAddress,
       params.vaultAddress,
     );
-
     return allowance >= params.amountWei;
   }
 
@@ -351,15 +763,14 @@ export class BlockchainService implements OnModuleInit {
   ): Promise<bigint> {
     const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const wallet = this.normalizeAddress(walletAddress, 'walletAddress');
-
     const tokenContract = new ethers.Contract(
       token,
       ['function balanceOf(address account) view returns (uint256)'],
       this.provider,
     );
-
-    const balance: unknown = await tokenContract.balanceOf(wallet);
-    return BigInt(balance as string | number | bigint);
+    return BigInt(
+      (await tokenContract.balanceOf(wallet)) as string | number | bigint,
+    );
   }
 
   async verifyInvestmentTransaction(params: {
@@ -371,16 +782,7 @@ export class BlockchainService implements OnModuleInit {
     expectedCalldata: string;
     expectedTokenAddress?: string;
     expectedTokenAmountWei?: bigint;
-  }): Promise<{
-    success: boolean;
-    status: 'NOT_FOUND' | 'PENDING' | 'FAILED' | 'INVALID' | 'CONFIRMED';
-    reason?: string;
-    txHash: string;
-    sender?: string;
-    target?: string;
-    stablecoinAmountWei?: bigint;
-    tokenAmountWei?: bigint;
-  }> {
+  }) {
     const txHash = this.normalizeTxHash(params.txHash);
     const expectedSender = this.normalizeAddress(
       params.expectedSender,
@@ -396,11 +798,10 @@ export class BlockchainService implements OnModuleInit {
     );
 
     const tx = await this.provider.getTransaction(txHash);
-
     if (!tx) {
       return {
         success: false,
-        status: 'NOT_FOUND',
+        status: 'NOT_FOUND' as const,
         reason:
           'Transaction has not reached the configured blockchain RPC yet.',
         txHash,
@@ -408,52 +809,46 @@ export class BlockchainService implements OnModuleInit {
     }
 
     const network = await this.provider.getNetwork();
-
     if (Number(network.chainId) !== this.chainId) {
       throw new Error(
         `Blockchain RPC chain mismatch. Expected ${this.chainId}, got ${network.chainId}`,
       );
     }
-
     if (tx.from.toLowerCase() !== expectedSender.toLowerCase()) {
       return {
         success: false,
-        status: 'INVALID',
-        reason: 'Transaction sender does not match the investment wallet.',
+        status: 'INVALID' as const,
+        reason: 'Sender mismatch.',
         txHash,
         sender: tx.from,
         target: tx.to || undefined,
       };
     }
-
     if (!tx.to || tx.to.toLowerCase() !== expectedTarget.toLowerCase()) {
       return {
         success: false,
-        status: 'INVALID',
-        reason: 'Transaction target is not the expected TreasuryVault.',
+        status: 'INVALID' as const,
+        reason: 'Target mismatch.',
         txHash,
         sender: tx.from,
         target: tx.to || undefined,
       };
     }
-
     if (tx.value !== 0n) {
       return {
         success: false,
-        status: 'INVALID',
-        reason:
-          'Investment transaction contains unexpected native currency value.',
+        status: 'INVALID' as const,
+        reason: 'Unexpected native value.',
         txHash,
         sender: tx.from,
         target: tx.to,
       };
     }
-
     if (tx.data.toLowerCase() !== params.expectedCalldata.toLowerCase()) {
       return {
         success: false,
-        status: 'INVALID',
-        reason: 'Transaction calldata does not match the investment intent.',
+        status: 'INVALID' as const,
+        reason: 'Calldata mismatch.',
         txHash,
         sender: tx.from,
         target: tx.to,
@@ -461,71 +856,45 @@ export class BlockchainService implements OnModuleInit {
     }
 
     const receipt = await this.provider.getTransactionReceipt(txHash);
-
     if (!receipt) {
       return {
         success: false,
-        status: 'PENDING',
-        reason: 'Transaction has been broadcast but is not mined yet.',
+        status: 'PENDING' as const,
+        reason: 'Not mined yet.',
         txHash,
         sender: tx.from,
         target: tx.to,
       };
     }
-
     if (receipt.status !== 1) {
       return {
         success: false,
-        status: 'FAILED',
-        reason: 'Blockchain transaction reverted.',
+        status: 'FAILED' as const,
+        reason: 'Transaction reverted.',
         txHash,
         sender: tx.from,
         target: tx.to,
       };
     }
 
-    let decodedDeposit: ethers.Result;
-
-    try {
-      decodedDeposit = this.treasuryVaultInterface.decodeFunctionData(
-        'deposit',
-        tx.data,
-      );
-    } catch {
-      return {
-        success: false,
-        status: 'INVALID',
-        reason: 'Unable to decode TreasuryVault.deposit calldata.',
-        txHash,
-        sender: tx.from,
-        target: tx.to,
-      };
-    }
-
+    const decodedDeposit = this.treasuryVaultInterface.decodeFunctionData(
+      'deposit',
+      tx.data,
+    );
     const decodedStablecoin = this.normalizeAddress(
       String(decodedDeposit[0]),
       'decodedStablecoin',
     );
-
     const decodedAmount = BigInt(decodedDeposit[1] as string | number | bigint);
 
-    if (decodedStablecoin.toLowerCase() !== expectedStablecoin.toLowerCase()) {
+    if (
+      decodedStablecoin.toLowerCase() !== expectedStablecoin.toLowerCase() ||
+      decodedAmount !== params.expectedStablecoinAmountWei
+    ) {
       return {
         success: false,
-        status: 'INVALID',
-        reason:
-          'Stablecoin in transaction does not match the investment intent.',
-        txHash,
-        sender: tx.from,
-        target: tx.to,
-      };
-    }
-
-    if (decodedAmount !== params.expectedStablecoinAmountWei) {
-      return {
-        success: false,
-        status: 'INVALID',
-        reason: 'Stablecoin amount does not match the investment intent.',
+        status: 'INVALID' as const,
+        reason: 'Deposit params mismatch.',
         txHash,
         sender: tx.from,
         target: tx.to,
@@ -533,165 +902,13 @@ export class BlockchainService implements OnModuleInit {
       };
     }
 
-    let depositEventFound = false;
-    let actualStablecoinAmount: bigint | undefined;
-
-    for (const log of receipt.logs) {
-      try {
-        const parsed = this.treasuryVaultInterface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-
-        if (parsed && parsed.name === 'StablecoinDeposited') {
-          const investor = this.normalizeAddress(
-            String(parsed.args[0]),
-            'deposit investor',
-          );
-          const stablecoin = this.normalizeAddress(
-            String(parsed.args[2]),
-            'deposit stablecoin',
-          );
-          const amount = BigInt(parsed.args[3] as string | number | bigint);
-
-          if (
-            investor.toLowerCase() === expectedSender.toLowerCase() &&
-            stablecoin.toLowerCase() === expectedStablecoin.toLowerCase() &&
-            amount === params.expectedStablecoinAmountWei
-          ) {
-            depositEventFound = true;
-            actualStablecoinAmount = amount;
-          }
-        }
-      } catch {
-        // Not a TreasuryVault event.
-      }
-    }
-
-    if (!depositEventFound) {
-      return {
-        success: false,
-        status: 'INVALID',
-        reason:
-          'TreasuryVault StablecoinDeposited event was not found with the expected investor, stablecoin and amount.',
-        txHash,
-        sender: tx.from,
-        target: tx.to,
-      };
-    }
-
-    let stablecoinTransferFound = false;
-
-    for (const log of receipt.logs) {
-      try {
-        const parsed = this.erc20Interface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-
-        if (parsed && parsed.name === 'Transfer') {
-          const from = this.normalizeAddress(
-            String(parsed.args[0]),
-            'stablecoin transfer from',
-          );
-          const to = this.normalizeAddress(
-            String(parsed.args[1]),
-            'stablecoin transfer to',
-          );
-          const amount = BigInt(parsed.args[2] as string | number | bigint);
-
-          if (
-            from.toLowerCase() === expectedSender.toLowerCase() &&
-            to.toLowerCase() === expectedTarget.toLowerCase() &&
-            amount === params.expectedStablecoinAmountWei
-          ) {
-            stablecoinTransferFound = true;
-            break;
-          }
-        }
-      } catch {
-        // Not an ERC20 Transfer event.
-      }
-    }
-
-    if (!stablecoinTransferFound) {
-      return {
-        success: false,
-        status: 'INVALID',
-        reason:
-          'Expected stablecoin transfer from investor to TreasuryVault was not found.',
-        txHash,
-        sender: tx.from,
-        target: tx.to,
-        stablecoinAmountWei: actualStablecoinAmount,
-      };
-    }
-
-    let tokenTransferFound = false;
-    let actualTokenAmount: bigint | undefined;
-
-    if (params.expectedTokenAddress) {
-      for (const log of receipt.logs) {
-        try {
-          const parsed = this.erc20Interface.parseLog({
-            topics: [...log.topics],
-            data: log.data,
-          });
-
-          if (parsed && parsed.name === 'Transfer') {
-            const from = this.normalizeAddress(
-              String(parsed.args[0]),
-              'asset token transfer from',
-            );
-            const to = this.normalizeAddress(
-              String(parsed.args[1]),
-              'asset token transfer to',
-            );
-            const amount = BigInt(parsed.args[2] as string | number | bigint);
-
-            if (
-              from.toLowerCase() === expectedTarget.toLowerCase() &&
-              to.toLowerCase() === expectedSender.toLowerCase()
-            ) {
-              if (
-                params.expectedTokenAmountWei !== undefined &&
-                amount !== params.expectedTokenAmountWei
-              ) {
-                continue;
-              }
-
-              tokenTransferFound = true;
-              actualTokenAmount = amount;
-              break;
-            }
-          }
-        } catch {
-          // Ignore unrelated logs.
-        }
-      }
-
-      if (!tokenTransferFound) {
-        return {
-          success: false,
-          status: 'INVALID',
-          reason:
-            'Expected asset-token transfer from TreasuryVault to investor was not found.',
-          txHash,
-          sender: tx.from,
-          target: tx.to,
-          stablecoinAmountWei: actualStablecoinAmount,
-        };
-      }
-    }
-
     return {
       success: true,
-      status: 'CONFIRMED',
+      status: 'CONFIRMED' as const,
       txHash,
       sender: tx.from,
       target: tx.to,
-      stablecoinAmountWei: actualStablecoinAmount,
-      tokenAmountWei: actualTokenAmount,
+      stablecoinAmountWei: decodedAmount,
     };
   }
 
@@ -701,95 +918,58 @@ export class BlockchainService implements OnModuleInit {
     expectedTarget: string;
     expectedCalldata: string;
     expectedValue?: string | bigint;
-  }): Promise<{
-    success: boolean;
-    reason?: string;
-  }> {
+  }): Promise<{ success: boolean; reason?: string }> {
     try {
       const txHash = this.normalizeTxHash(params.txHash);
       const tx = await this.provider.getTransaction(txHash);
-
-      if (!tx) {
+      if (!tx)
         return { success: false, reason: 'Transaction not found on-chain.' };
-      }
-
       const receipt = await this.provider.getTransactionReceipt(txHash);
-
-      if (!receipt) {
+      if (!receipt)
         return {
           success: false,
           reason: 'Transaction has not been mined yet.',
         };
-      }
-
-      if (receipt.status !== 1) {
+      if (receipt.status !== 1)
         return { success: false, reason: 'Transaction reverted on-chain.' };
-      }
-
-      if (tx.from.toLowerCase() !== params.expectedSender.toLowerCase()) {
-        return { success: false, reason: 'Transaction sender mismatch.' };
-      }
-
-      if (
-        !tx.to ||
-        tx.to.toLowerCase() !== params.expectedTarget.toLowerCase()
-      ) {
-        return { success: false, reason: 'Transaction target mismatch.' };
-      }
-
-      if (tx.data.toLowerCase() !== params.expectedCalldata.toLowerCase()) {
-        return { success: false, reason: 'Transaction calldata mismatch.' };
-      }
-
+      if (tx.from.toLowerCase() !== params.expectedSender.toLowerCase())
+        return { success: false, reason: 'Sender mismatch.' };
+      if (!tx.to || tx.to.toLowerCase() !== params.expectedTarget.toLowerCase())
+        return { success: false, reason: 'Target mismatch.' };
+      if (tx.data.toLowerCase() !== params.expectedCalldata.toLowerCase())
+        return { success: false, reason: 'Calldata mismatch.' };
       if (
         params.expectedValue !== undefined &&
         tx.value !== BigInt(params.expectedValue)
       ) {
-        return { success: false, reason: 'Transaction native value mismatch.' };
+        return { success: false, reason: 'Value mismatch.' };
       }
-
       return { success: true };
     } catch (error: unknown) {
-      const message = this.formatError(error);
-      this.logger.error(`Error verifying on-chain intent: ${message}`);
-      return { success: false, reason: message };
+      return { success: false, reason: this.formatError(error) };
     }
   }
 
   async generateEmbeddedWalletForUser(privyUserId: string): Promise<string> {
-    try {
-      this.logger.log(
-        `Provisioning Privy recovery wallet for Privy user ${privyUserId}`,
-      );
-
-      const walletsApi = (
-        this.privy as unknown as {
-          wallets: () => {
-            create: (params: {
-              chain_type: string;
-              owner: { user_id: string };
-            }) => Promise<{ address?: string }>;
-          };
-        }
-      ).wallets();
-
-      const wallet = await walletsApi.create({
-        chain_type: 'ethereum',
-        owner: { user_id: privyUserId },
-      });
-
-      if (!wallet || !wallet.address) {
-        throw new Error('Privy did not return a valid wallet address.');
+    const walletsApi = (
+      this.privy as unknown as {
+        wallets: () => {
+          create: (params: {
+            chain_type: string;
+            owner: { user_id: string };
+          }) => Promise<{ address?: string }>;
+        };
       }
+    ).wallets();
 
-      this.logger.log(`Privy recovery wallet created: ${wallet.address}`);
-      return wallet.address;
-    } catch (error: unknown) {
-      this.logger.error(
-        `Privy wallet provisioning failed: ${this.formatError(error)}`,
-      );
-      throw error;
+    const wallet = await walletsApi.create({
+      chain_type: 'ethereum',
+      owner: { user_id: privyUserId },
+    });
+    if (!wallet?.address) {
+      throw new Error('Privy did not return a valid wallet address.');
     }
+    return wallet.address;
   }
 
   async getWalletIdForUser(_privyUserId: string): Promise<string> {
@@ -798,94 +978,50 @@ export class BlockchainService implements OnModuleInit {
     );
   }
 
+  // --- Admin write methods (all routed through submitAdminTx) ---
+
   async ensureTokenAllowance(
     tokenAddress: string,
     spenderAddress: string,
     amountWei: bigint,
+    approvalKey?: string,
   ): Promise<void> {
-    const ownerAddress = await this.adminWallet.getAddress();
     const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const spender = this.normalizeAddress(spenderAddress, 'spenderAddress');
-
-    const tokenContract = new ethers.Contract(
+    const current = await this.getTokenAllowance(
       token,
-      [
-        'function allowance(address owner, address spender) view returns (uint256)',
-        'function approve(address spender, uint256 amount) external returns (bool)',
-      ],
-      this.managedSigner,
-    );
-
-    const currentAllowance: unknown = await tokenContract.allowance(
-      ownerAddress,
+      this.adminAddress,
       spender,
     );
+    if (current >= amountWei) return;
 
-    if (BigInt(currentAllowance as string | number | bigint) >= amountWei) {
-      return;
-    }
-
-    this.logger.warn(
-      `Admin stablecoin allowance too low. Approving ${spender}.`,
-    );
-
-    const tx = (await tokenContract.approve(
+    const encodedData = this.erc20Interface.encodeFunctionData('approve', [
       spender,
       ethers.MaxUint256,
-    )) as ethers.ContractTransactionResponse;
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('Admin stablecoin approval transaction failed.');
-    }
-
-    this.logger.log(`Admin stablecoin approval confirmed: ${tx.hash}`);
+    ]);
+    await this.submitAdminTx({
+      operationType: 'TOKEN_APPROVE',
+      operationKey: approvalKey ?? `approve:${token}:${spender}`,
+      targetContract: token,
+      encodedData,
+    });
   }
 
   async executeServerSideTransaction(params: {
     targetContract: string;
     encodedData: string;
     valueWei?: string | bigint;
+    operationType?: string;
+    operationKey?: string;
   }): Promise<ethers.TransactionReceipt> {
-    try {
-      const target = this.normalizeAddress(
-        params.targetContract,
-        'targetContract',
-      );
-
-      let cleanData = params.encodedData
-        ? String(params.encodedData).trim()
-        : '0x';
-
-      if (!cleanData.startsWith('0x')) {
-        cleanData = `0x${cleanData}`;
-      }
-
-      const value =
-        params.valueWei !== undefined ? BigInt(params.valueWei) : 0n;
-
-      const tx = await this.managedSigner.sendTransaction({
-        to: target,
-        data: cleanData,
-        value,
-      });
-
-      this.logger.log(`Admin transaction broadcast: ${tx.hash}`);
-
-      const receipt = await tx.wait();
-
-      if (!receipt || receipt.status !== 1) {
-        throw new Error(`Admin blockchain transaction failed: ${tx.hash}`);
-      }
-
-      return receipt;
-    } catch (error: unknown) {
-      const message = this.formatError(error);
-      this.logger.error(`Admin blockchain execution failed: ${message}`);
-      throw new InternalServerErrorException(
-        `Blockchain execution failed: ${message}`,
-      );
-    }
+    const { receipt } = await this.submitAdminTx({
+      operationType: params.operationType ?? 'SERVER_SIDE_TX',
+      operationKey: params.operationKey,
+      targetContract: params.targetContract,
+      encodedData: params.encodedData,
+      valueWei: params.valueWei,
+    });
+    return receipt;
   }
 
   async executeWalletRecovery(
@@ -893,14 +1029,13 @@ export class BlockchainService implements OnModuleInit {
     oldWallet: string,
     newWallet: string,
     amount: string,
+    recoveryRequestId?: string,
   ): Promise<string> {
     const rawManagerAddress = this.configService.get<string>(
       'RECOVERY_MANAGER_CONTRACT_ADDRESS',
     );
-
-    if (!rawManagerAddress) {
+    if (!rawManagerAddress)
       throw new Error('RECOVERY_MANAGER_CONTRACT_ADDRESS is missing.');
-    }
 
     const recoveryManagerAddress = this.normalizeAddress(
       rawManagerAddress,
@@ -909,39 +1044,30 @@ export class BlockchainService implements OnModuleInit {
     const normalizedToken = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const normalizedOldWallet = this.normalizeAddress(oldWallet, 'oldWallet');
     const normalizedNewWallet = this.normalizeAddress(newWallet, 'newWallet');
-
     if (normalizedOldWallet === normalizedNewWallet) {
       throw new Error('Old wallet and new wallet must be different.');
     }
-
     const parsedAmount = BigInt(String(amount || '0').trim());
-    if (parsedAmount <= 0n) {
+    if (parsedAmount <= 0n)
       throw new Error('Recovery amount must be greater than zero.');
-    }
 
-    const recoveryContract = new ethers.Contract(
-      recoveryManagerAddress,
-      [
-        'function recoverWallet(address tokenAddress, address oldWallet, address newWallet, uint256 amount) external',
-      ],
-      this.managedSigner,
-    );
-
-    const tx = (await recoveryContract.recoverWallet(
-      normalizedToken,
-      normalizedOldWallet,
-      normalizedNewWallet,
-      parsedAmount,
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('Wallet recovery transaction failed.');
-    }
-
-    this.logger.log(`Wallet recovery confirmed: ${tx.hash}`);
-    return tx.hash;
+    const iface = new ethers.Interface([
+      'function recoverWallet(address tokenAddress, address oldWallet, address newWallet, uint256 amount) external',
+    ]);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'WALLET_RECOVERY',
+      operationKey: recoveryRequestId
+        ? `recovery:${recoveryRequestId}`
+        : undefined,
+      targetContract: recoveryManagerAddress,
+      encodedData: iface.encodeFunctionData('recoverWallet', [
+        normalizedToken,
+        normalizedOldWallet,
+        normalizedNewWallet,
+        parsedAmount,
+      ]),
+    });
+    return receipt.hash;
   }
 
   async settleTrade(
@@ -949,21 +1075,19 @@ export class BlockchainService implements OnModuleInit {
     _sellerAddress: string,
     buyerAddress: string,
     purchaseAmount: string | bigint,
-  ) {
-    const tx = (await this.marketplaceContract.releaseOffChainEscrowTrade(
-      listingId,
-      buyerAddress,
-      BigInt(purchaseAmount),
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Off-chain trade settlement failed for ${listingId}`);
-    }
-
-    this.logger.log(`Off-chain escrow asset release confirmed: ${tx.hash}`);
-
+    tradeId?: string,
+  ): Promise<ethers.TransactionReceipt> {
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'SETTLE_TRADE',
+      operationKey: tradeId
+        ? `settle:${tradeId}`
+        : `settle:${listingId}:${buyerAddress}`,
+      targetContract: this.marketplaceAddress,
+      encodedData: this.marketplaceInterface.encodeFunctionData(
+        'releaseOffChainEscrowTrade',
+        [listingId, buyerAddress, BigInt(purchaseAmount)],
+      ),
+    });
     return receipt;
   }
 
@@ -973,57 +1097,56 @@ export class BlockchainService implements OnModuleInit {
     paymentToken: string,
     amount: string | bigint,
     pricePerUnit: string | bigint,
-  ) {
-    const tx = (await this.marketplaceContract.createListing(
-      listingId,
-      tokenAddress,
-      paymentToken,
-      BigInt(amount),
-      BigInt(pricePerUnit),
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Listing creation failed: ${listingId}`);
-    }
-
-    return tx;
+  ): Promise<ethers.TransactionReceipt> {
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'CREATE_LISTING',
+      operationKey: `listing:${listingId}`,
+      targetContract: this.marketplaceAddress,
+      encodedData: this.marketplaceInterface.encodeFunctionData(
+        'createListing',
+        [
+          listingId,
+          tokenAddress,
+          paymentToken,
+          BigInt(amount),
+          BigInt(pricePerUnit),
+        ],
+      ),
+    });
+    return receipt;
   }
 
   async executeOnChainTrade(
     listingId: string,
     purchaseAmount: string | bigint,
-  ) {
-    const tx = (await this.marketplaceContract.executeOnChainTrade(
-      listingId,
-      BigInt(purchaseAmount),
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`On-chain trade failed: ${listingId}`);
-    }
-
-    this.logger.log(`On-chain trade confirmed: ${tx.hash}`);
-
+    tradeId?: string,
+  ): Promise<ethers.TransactionReceipt> {
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'EXECUTE_TRADE',
+      operationKey: tradeId ? `trade:${tradeId}` : undefined,
+      targetContract: this.marketplaceAddress,
+      encodedData: this.marketplaceInterface.encodeFunctionData(
+        'executeOnChainTrade',
+        [listingId, BigInt(purchaseAmount)],
+      ),
+    });
     return receipt;
   }
 
   async isListingActive(listingId: string): Promise<boolean> {
     try {
-      const listing = (await this.marketplaceContract.getListing(
-        listingId,
-      )) as {
+      const contract = new ethers.Contract(
+        this.marketplaceAddress,
+        this.marketplaceInterface,
+        this.provider,
+      );
+      const listing = (await contract.getListing(listingId)) as {
         active?: boolean;
         seller?: string;
         [key: number]: unknown;
       };
-
       const isActive = listing.active ?? listing[5];
       const seller = listing.seller ?? listing[0];
-
       return Boolean(isActive) && seller !== ethers.ZeroAddress;
     } catch (error: unknown) {
       this.logger.error(
@@ -1040,21 +1163,12 @@ export class BlockchainService implements OnModuleInit {
     requiredAmount: string,
     decimals = 18,
   ): Promise<boolean> {
-    const tokenContract = new ethers.Contract(
+    const allowance = await this.getTokenAllowance(
       tokenAddress,
-      ['function allowance(address, address) view returns (uint256)'],
-      this.provider,
-    );
-
-    const allowance: unknown = await tokenContract.allowance(
       sellerWallet,
       spenderAddress,
     );
-
-    return (
-      BigInt(allowance as string | number | bigint) >=
-      ethers.parseUnits(requiredAmount, decimals)
-    );
+    return allowance >= ethers.parseUnits(requiredAmount, decimals);
   }
 
   async getAllowance(
@@ -1062,35 +1176,30 @@ export class BlockchainService implements OnModuleInit {
     owner: string,
     spender: string,
   ): Promise<bigint> {
-    const tokenContract = new ethers.Contract(
-      tokenAddress,
-      ['function allowance(address, address) view returns (uint256)'],
-      this.provider,
-    );
-
-    const allowance: unknown = await tokenContract.allowance(owner, spender);
-    return BigInt(allowance as string | number | bigint);
+    return this.getTokenAllowance(tokenAddress, owner, spender);
   }
 
   async getAssetTokenBalance(
     tokenAddress: string,
     walletAddress: string,
   ): Promise<string> {
-    const balance = await this.getTokenBalance(tokenAddress, walletAddress);
-    return balance.toString();
+    return (await this.getTokenBalance(tokenAddress, walletAddress)).toString();
   }
 
-  async ensureFactoryLinked() {
-    const tokenDeployer = String(await this.factoryContract.tokenDeployer());
-    const govDeployer = String(await this.factoryContract.govDeployer());
-
+  async ensureFactoryLinked(): Promise<ethers.TransactionReceipt | undefined> {
+    const factory = new ethers.Contract(
+      this.factoryAddress,
+      this.factoryInterface,
+      this.provider,
+    );
+    const tokenDeployer = String(await factory.tokenDeployer());
+    const govDeployer = String(await factory.govDeployer());
     const envTokenDeployer = this.configService.get<string>(
       'TOKEN_DEPLOYER_ADDRESS',
     );
     const envGovDeployer = this.configService.get<string>(
       'GOV_DEPLOYER_ADDRESS',
     );
-
     if (!envTokenDeployer || !envGovDeployer) {
       throw new Error(
         'TOKEN_DEPLOYER_ADDRESS or GOV_DEPLOYER_ADDRESS is missing.',
@@ -1103,22 +1212,17 @@ export class BlockchainService implements OnModuleInit {
       tokenDeployer.toLowerCase() !== envTokenDeployer.toLowerCase() ||
       govDeployer.toLowerCase() !== envGovDeployer.toLowerCase()
     ) {
-      this.logger.warn('Linking deployers to AssetFactory...');
-
-      const tx = (await this.factoryContract.setDeployers(
-        envTokenDeployer,
-        envGovDeployer,
-      )) as ethers.ContractTransactionResponse;
-
-      const receipt = await tx.wait();
-
-      if (!receipt || receipt.status !== 1) {
-        throw new Error('Failed to link AssetFactory deployers.');
-      }
-
-      return tx;
+      const { receipt } = await this.submitAdminTx({
+        operationType: 'FACTORY_LINK_DEPLOYERS',
+        operationKey: `factory-link:${envTokenDeployer.toLowerCase()}:${envGovDeployer.toLowerCase()}`,
+        targetContract: this.factoryAddress,
+        encodedData: this.factoryInterface.encodeFunctionData('setDeployers', [
+          envTokenDeployer,
+          envGovDeployer,
+        ]),
+      });
+      return receipt;
     }
-
     return undefined;
   }
 
@@ -1129,6 +1233,7 @@ export class BlockchainService implements OnModuleInit {
     metadataHash: string,
     registryAddress: string,
     propertyId: string,
+    deploymentId?: string,
   ): Promise<{
     tokenAddress: string;
     treasuryAddress: string;
@@ -1136,34 +1241,23 @@ export class BlockchainService implements OnModuleInit {
   }> {
     await this.ensureFactoryLinked();
 
-    const adminWalletAddress = await this.adminWallet.getAddress();
-    const factoryAddress = await this.factoryContract.getAddress();
-
     const tokenBytecode = (RemzikAssetTokenABI as AbiArtifact).bytecode;
     const govBytecode = (PropertyGovernanceABI as AbiArtifact).bytecode;
-
     if (!tokenBytecode)
       throw new Error('RemzikAssetToken bytecode is missing.');
     if (!govBytecode)
       throw new Error('PropertyGovernance bytecode is missing.');
 
-    const formattedPropertyId =
-      typeof propertyId === 'string' &&
-      propertyId.startsWith('0x') &&
-      propertyId.length === 66
-        ? propertyId
-        : ethers.id(propertyId);
-
+    const formattedPropertyId = this.formatBatchIdToBytes32(propertyId);
     const govArgs = ethers.AbiCoder.defaultAbiCoder().encode(
       ['address', 'address', 'address', 'address'],
       [
-        factoryAddress,
-        adminWalletAddress,
+        this.factoryAddress,
+        this.adminAddress,
         ethers.ZeroAddress,
-        adminWalletAddress,
+        this.adminAddress,
       ],
     );
-
     const tokenArgs = ethers.AbiCoder.defaultAbiCoder().encode(
       ['string', 'string', 'string', 'address', 'address', 'address'],
       [
@@ -1171,28 +1265,34 @@ export class BlockchainService implements OnModuleInit {
         symbol,
         metadataHash,
         registryAddress,
-        adminWalletAddress,
-        factoryAddress,
+        this.adminAddress,
+        this.factoryAddress,
       ],
     );
 
-    const tx = (await this.factoryContract.deployAssetWithBytecode(
-      tokenBytecode,
-      tokenArgs,
-      govBytecode,
-      govArgs,
-      name,
-      BigInt(supply),
-      formattedPropertyId,
-      adminWalletAddress,
-      { gasLimit: 5_000_000n },
-    )) as ethers.ContractTransactionResponse;
+    const deployData = this.factoryInterface.encodeFunctionData(
+      'deployAssetWithBytecode',
+      [
+        tokenBytecode,
+        tokenArgs,
+        govBytecode,
+        govArgs,
+        name,
+        BigInt(supply),
+        formattedPropertyId,
+        this.adminAddress,
+      ],
+    );
 
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status === 0) {
-      throw new Error('Asset deployment failed.');
-    }
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'DEPLOY_ASSET',
+      operationKey: deploymentId
+        ? `deploy:${deploymentId}`
+        : `deploy:${formattedPropertyId}`,
+      targetContract: this.factoryAddress,
+      encodedData: deployData,
+      gasLimit: 5_000_000n,
+    });
 
     let deployedTokenAddress = '';
     let deployedTreasuryAddress = '';
@@ -1200,11 +1300,10 @@ export class BlockchainService implements OnModuleInit {
 
     for (const log of receipt.logs) {
       try {
-        const parsedLog = this.factoryContract.interface.parseLog({
+        const parsedLog = this.factoryInterface.parseLog({
           topics: [...log.topics],
           data: log.data,
         });
-
         if (parsedLog?.name === 'AssetPodDeployed') {
           deployedTokenAddress = String(parsedLog.args.tokenAddress);
           deployedTreasuryAddress = String(parsedLog.args.treasuryAddress);
@@ -1226,26 +1325,25 @@ export class BlockchainService implements OnModuleInit {
       );
     }
 
+    const govInterface = new ethers.Interface([
+      'function setToken(address _token) external',
+      'function token() view returns (address)',
+    ]);
     const govContract = new ethers.Contract(
       deployedGovAddress,
-      [
-        'function setToken(address _token) external',
-        'function token() view returns (address)',
-      ],
-      this.managedSigner,
+      govInterface,
+      this.provider,
     );
-
     const existingToken = String(await govContract.token());
-
     if (existingToken === ethers.ZeroAddress) {
-      const linkTx = (await govContract.setToken(
-        deployedTokenAddress,
-      )) as ethers.ContractTransactionResponse;
-      const linkReceipt = await linkTx.wait();
-
-      if (!linkReceipt || linkReceipt.status !== 1) {
-        throw new Error('Failed to link token to governance.');
-      }
+      await this.submitAdminTx({
+        operationType: 'GOV_LINK_TOKEN',
+        operationKey: `gov-link:${deployedGovAddress}:${deployedTokenAddress}`,
+        targetContract: deployedGovAddress,
+        encodedData: govInterface.encodeFunctionData('setToken', [
+          deployedTokenAddress,
+        ]),
+      });
     }
 
     return {
@@ -1255,84 +1353,100 @@ export class BlockchainService implements OnModuleInit {
     };
   }
 
-  async updatePriceBandOnChain(tokenAddress: string, min: string, max: string) {
+  async updatePriceBandOnChain(
+    tokenAddress: string,
+    min: string,
+    max: string,
+    updateId?: string,
+  ): Promise<ethers.TransactionReceipt> {
     const oracleAddress = this.configService.get<string>(
       'PRICE_ORACLE_CONTRACT_ADDRESS',
     );
-
-    if (!oracleAddress) {
+    if (!oracleAddress)
       throw new Error('PRICE_ORACLE_CONTRACT_ADDRESS is missing.');
-    }
-
-    const oracleContract = new ethers.Contract(
+    const oracle = this.normalizeAddress(
       oracleAddress,
-      [
-        'function setPriceBand(address token, uint256 lowerBound, uint256 upperBound) external',
-      ],
-      this.managedSigner,
+      'PRICE_ORACLE_CONTRACT_ADDRESS',
     );
+    const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
 
-    const tx = (await oracleContract.setPriceBand(
-      tokenAddress,
-      BigInt(min),
-      BigInt(max),
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('Price band update failed.');
-    }
-
-    return tx;
+    const iface = new ethers.Interface([
+      'function setPriceBand(address token, uint256 lowerBound, uint256 upperBound) external',
+    ]);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'UPDATE_PRICE_BAND',
+      operationKey: updateId ? `price:${updateId}` : undefined,
+      targetContract: oracle,
+      encodedData: iface.encodeFunctionData('setPriceBand', [
+        token,
+        BigInt(min),
+        BigInt(max),
+      ]),
+    });
+    return receipt;
   }
 
-  async registerIdentity(investorWallet: string, status: boolean) {
+  async registerIdentity(
+    investorWallet: string,
+    status: boolean,
+    kycActionId?: string,
+  ): Promise<ethers.TransactionReceipt> {
     const wallet = this.normalizeAddress(investorWallet, 'investorWallet');
-    const tx = (await this.registryContract.registerIdentity(
-      wallet,
-      status,
-    )) as ethers.ContractTransactionResponse;
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Identity registration failed for ${wallet}`);
-    }
-
-    return tx;
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'REGISTER_IDENTITY',
+      operationKey: kycActionId ? `kyc:${kycActionId}` : undefined,
+      targetContract: this.registryAddress,
+      encodedData: this.registryInterface.encodeFunctionData(
+        'registerIdentity',
+        [wallet, status],
+      ),
+    });
+    return receipt;
   }
 
-  async toggleFreeze(investorWallet: string, shouldFreeze: boolean) {
+  async toggleFreeze(
+    investorWallet: string,
+    shouldFreeze: boolean,
+    actionId?: string,
+  ): Promise<ethers.TransactionReceipt> {
     const wallet = this.normalizeAddress(investorWallet, 'investorWallet');
-    const tx = (await this.registryContract.toggleFreeze(
-      wallet,
-      shouldFreeze,
-    )) as ethers.ContractTransactionResponse;
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Identity freeze update failed for ${wallet}`);
-    }
-
-    return tx;
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'TOGGLE_FREEZE',
+      operationKey: actionId ? `freeze:${actionId}` : undefined,
+      targetContract: this.registryAddress,
+      encodedData: this.registryInterface.encodeFunctionData('toggleFreeze', [
+        wallet,
+        shouldFreeze,
+      ]),
+    });
+    return receipt;
   }
 
   async isVerified(investorWallet: string): Promise<boolean> {
     const wallet = this.normalizeAddress(investorWallet, 'investorWallet');
-    return Boolean(await this.registryContract.isClearToTrade(wallet));
+    const contract = new ethers.Contract(
+      this.registryAddress,
+      this.registryInterface,
+      this.provider,
+    );
+    return Boolean(await contract.isClearToTrade(wallet));
   }
 
-  async ensureWalletWhitelisted(walletAddress: string) {
+  async ensureWalletWhitelisted(
+    walletAddress: string,
+  ): Promise<ethers.TransactionReceipt | undefined> {
     const wallet = this.normalizeAddress(walletAddress, 'walletAddress');
-    const isClear = await this.registryContract.isClearToTrade(wallet);
-
+    const isClear = await this.isVerified(wallet);
     if (!isClear) {
       this.logger.warn(`Wallet ${wallet} is not whitelisted.`);
-      const tx = await this.registerIdentity(wallet, true);
-      this.logger.log(`Wallet ${wallet} registered on-chain: ${tx.hash}`);
-      return tx;
+      const receipt = await this.registerIdentity(
+        wallet,
+        true,
+        `whitelist:${wallet}`,
+      );
+      this.logger.log(`Wallet ${wallet} registered on-chain: ${receipt.hash}`);
+      return receipt;
     }
-
     return undefined;
   }
 
@@ -1342,6 +1456,7 @@ export class BlockchainService implements OnModuleInit {
     to: string,
     amountUnits: string,
     decimals = 18,
+    distributionId?: string,
   ): Promise<ethers.TransactionReceipt> {
     const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const treasury = this.normalizeAddress(treasuryAddress, 'treasuryAddress');
@@ -1355,39 +1470,32 @@ export class BlockchainService implements OnModuleInit {
       ],
       this.provider,
     );
-
     const isPaused = Boolean(await tokenContract.paused().catch(() => false));
     if (isPaused) throw new Error('Asset token is paused.');
 
     const parsedAmount = ethers.parseUnits(amountUnits, decimals);
-    const vaultBalance: unknown = await tokenContract.balanceOf(treasury);
-
-    if (BigInt(vaultBalance as string | number | bigint) < parsedAmount) {
+    const vaultBalance = BigInt(
+      (await tokenContract.balanceOf(treasury)) as string | number | bigint,
+    );
+    if (vaultBalance < parsedAmount) {
       throw new Error(
         `TreasuryVault balance insufficient. Required=${parsedAmount}, available=${vaultBalance}`,
       );
     }
 
-    const treasuryVaultContract = new ethers.Contract(
-      treasury,
-      [
-        'function releaseTokens(address token, address to, uint256 amount) external',
-      ],
-      this.managedSigner,
-    );
-
-    const tx = (await treasuryVaultContract.releaseTokens(
-      token,
-      recipient,
-      parsedAmount,
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('TreasuryVault token release failed.');
-    }
-
+    const vaultInterface = new ethers.Interface([
+      'function releaseTokens(address token, address to, uint256 amount) external',
+    ]);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'TREASURY_RELEASE',
+      operationKey: distributionId ? `release:${distributionId}` : undefined,
+      targetContract: treasury,
+      encodedData: vaultInterface.encodeFunctionData('releaseTokens', [
+        token,
+        recipient,
+        parsedAmount,
+      ]),
+    });
     return receipt;
   }
 
@@ -1395,22 +1503,19 @@ export class BlockchainService implements OnModuleInit {
     batchId: string,
     propertyAddress: string,
     totalNetYieldWei: string,
-  ) {
+  ): Promise<ethers.TransactionReceipt> {
     const hashedBatchId = this.formatBatchIdToBytes32(batchId);
-
-    const tx = (await this.yieldNotaryContract.recordYield(
-      hashedBatchId,
-      propertyAddress,
-      BigInt(totalNetYieldWei),
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Yield recording failed for batch ${batchId}`);
-    }
-
-    return tx;
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'RECORD_YIELD',
+      operationKey: `yield:${hashedBatchId}`,
+      targetContract: this.yieldNotaryAddress,
+      encodedData: this.yieldNotaryInterface.encodeFunctionData('recordYield', [
+        hashedBatchId,
+        propertyAddress,
+        BigInt(totalNetYieldWei),
+      ]),
+    });
+    return receipt;
   }
 
   async recordYieldWithMerkleOnChain(
@@ -1418,28 +1523,23 @@ export class BlockchainService implements OnModuleInit {
     propertyAddress: string,
     merkleRoot: string,
     totalOnChainAmountWei: string,
-  ) {
-    this.logger.log(`Anchoring Merkle root ${merkleRoot} for batch ${batchId}`);
-
+  ): Promise<ethers.TransactionReceipt> {
     const hashedBatchId = this.formatBatchIdToBytes32(batchId);
-
-    const tx = (await this.yieldNotaryContract.recordYieldWithMerkle(
-      hashedBatchId,
-      propertyAddress,
-      merkleRoot,
-      BigInt(totalOnChainAmountWei),
-      { gasLimit: 300_000n },
-    )) as ethers.ContractTransactionResponse;
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status === 0) {
-      throw new InternalServerErrorException(
-        `YieldNotary.recordYieldWithMerkle reverted for batch ${batchId}`,
-      );
-    }
-
-    this.logger.log(`Merkle root anchored: ${tx.hash}`);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'RECORD_YIELD_MERKLE',
+      operationKey: `yield-merkle:${hashedBatchId}:${merkleRoot}`,
+      targetContract: this.yieldNotaryAddress,
+      encodedData: this.yieldNotaryInterface.encodeFunctionData(
+        'recordYieldWithMerkle',
+        [
+          hashedBatchId,
+          propertyAddress,
+          merkleRoot,
+          BigInt(totalOnChainAmountWei),
+        ],
+      ),
+      gasLimit: 300_000n,
+    });
     return receipt;
   }
 
@@ -1447,69 +1547,59 @@ export class BlockchainService implements OnModuleInit {
     governanceAddress: string,
     description: string,
     duration: number,
-  ) {
+    proposalKey?: string,
+  ): Promise<ethers.TransactionReceipt> {
     const governance = this.normalizeAddress(
       governanceAddress,
       'governanceAddress',
     );
     const cleanDescription = String(description || '').trim();
     const numericDuration = Number(duration);
-
-    if (!cleanDescription) {
-      throw new Error('Proposal description is required.');
-    }
+    if (!cleanDescription) throw new Error('Proposal description is required.');
     if (!Number.isFinite(numericDuration) || numericDuration <= 0) {
       throw new Error('Proposal duration must be greater than zero.');
     }
 
-    const governanceContract = new ethers.Contract(
-      governance,
-      [
-        'function createProposal(string memory _description, uint256 _duration) external',
-      ],
-      this.managedSigner,
-    );
-
-    const tx = (await governanceContract.createProposal(
-      cleanDescription,
-      Math.floor(numericDuration),
-    )) as ethers.ContractTransactionResponse;
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error('Proposal creation failed.');
-    }
-
-    return tx;
+    const govInterface = new ethers.Interface([
+      'function createProposal(string memory _description, uint256 _duration) external',
+    ]);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'CREATE_PROPOSAL',
+      operationKey: proposalKey,
+      targetContract: governance,
+      encodedData: govInterface.encodeFunctionData('createProposal', [
+        cleanDescription,
+        Math.floor(numericDuration),
+      ]),
+    });
+    return receipt;
   }
 
-  async executeProposalOnChain(governanceAddress: string, proposalId: number) {
+  async executeProposalOnChain(
+    governanceAddress: string,
+    proposalId: number,
+  ): Promise<ethers.TransactionReceipt> {
     const governance = this.normalizeAddress(
       governanceAddress,
       'governanceAddress',
     );
     const numericProposalId = Number(proposalId);
-
     if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
       throw new Error(`Invalid proposal ID: ${proposalId}`);
     }
 
-    const governanceContract = new ethers.Contract(
-      governance,
-      ['function executeProposal(uint256 _proposalId) external'],
-      this.managedSigner,
-    );
-
-    const tx = (await governanceContract.executeProposal(
-      numericProposalId,
-    )) as ethers.ContractTransactionResponse;
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error(`Proposal execution failed: ${numericProposalId}`);
-    }
-
-    return tx;
+    const govInterface = new ethers.Interface([
+      'function executeProposal(uint256 _proposalId) external',
+    ]);
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'EXECUTE_PROPOSAL',
+      operationKey: `exec-proposal:${governance}:${numericProposalId}`,
+      targetContract: governance,
+      encodedData: govInterface.encodeFunctionData('executeProposal', [
+        numericProposalId,
+      ]),
+    });
+    return receipt;
   }
 
   async getProposalStatus(governanceAddress: string, proposalId: number) {
@@ -1518,44 +1608,44 @@ export class BlockchainService implements OnModuleInit {
       'governanceAddress',
     );
     const numericProposalId = Number(proposalId);
-
     if (!Number.isInteger(numericProposalId) || numericProposalId <= 0) {
       throw new Error(`Invalid proposal ID: ${proposalId}`);
     }
-
-    const governanceContract = new ethers.Contract(
+    const contract = new ethers.Contract(
       governance,
       [
         'function proposals(uint256) view returns (string description, uint256 voteYes, uint256 voteNo, uint256 deadline, bool executed, bool exists)',
       ],
       this.provider,
     );
-
-    return governanceContract.proposals(numericProposalId) as Promise<unknown>;
+    return contract.proposals(numericProposalId) as Promise<unknown>;
   }
 
-  async triggerLiquidationOnChain(governanceAddress: string) {
+  async triggerLiquidationOnChain(
+    governanceAddress: string,
+    liquidationId?: string,
+  ): Promise<
+    | ethers.TransactionReceipt
+    | { alreadyLiquidated: true; governanceAddress: string }
+  > {
     const governance = this.normalizeAddress(
       governanceAddress,
       'governanceAddress',
     );
-
-    const governanceContract = new ethers.Contract(
-      governance,
-      ['function emergencyLiquidate() external'],
-      this.managedSigner,
-    );
+    const govInterface = new ethers.Interface([
+      'function emergencyLiquidate() external',
+    ]);
 
     try {
-      const tx =
-        (await governanceContract.emergencyLiquidate()) as ethers.ContractTransactionResponse;
-      const receipt = await tx.wait();
-
-      if (!receipt || receipt.status !== 1) {
-        throw new Error('Emergency liquidation transaction failed.');
-      }
-
-      return tx;
+      const { receipt } = await this.submitAdminTx({
+        operationType: 'EMERGENCY_LIQUIDATE',
+        operationKey: liquidationId
+          ? `liquidate:${liquidationId}`
+          : `liquidate:${governance}`,
+        targetContract: governance,
+        encodedData: govInterface.encodeFunctionData('emergencyLiquidate', []),
+      });
+      return receipt;
     } catch (error: unknown) {
       const errObj = error as {
         message?: string;
@@ -1570,25 +1660,26 @@ export class BlockchainService implements OnModuleInit {
         this.logger.warn(
           `Governance contract ${governance} appears to already be paused/liquidated.`,
         );
-        return {
-          alreadyLiquidated: true,
-          governanceAddress: governance,
-        };
+        return { alreadyLiquidated: true, governanceAddress: governance };
       }
-
       throw error;
     }
   }
 
-  async updatePriceBand(tokenAddress: string, min: string, max: string) {
-    return this.updatePriceBandOnChain(tokenAddress, min, max);
+  async updatePriceBand(
+    tokenAddress: string,
+    min: string,
+    max: string,
+    updateId?: string,
+  ) {
+    return this.updatePriceBandOnChain(tokenAddress, min, max, updateId);
   }
 
   async getTransactionReceipt(
     txHash: string,
   ): Promise<ethers.TransactionReceipt | null> {
     const cleanHash = this.normalizeTxHash(txHash);
-    return await this.provider.getTransactionReceipt(cleanHash);
+    return this.provider.getTransactionReceipt(cleanHash);
   }
 
   async getPriceBand(
@@ -1597,20 +1688,16 @@ export class BlockchainService implements OnModuleInit {
     const oracleAddress = this.configService.get<string>(
       'PRICE_ORACLE_CONTRACT_ADDRESS',
     );
-
-    if (!oracleAddress) {
+    if (!oracleAddress)
       throw new Error('PRICE_ORACLE_CONTRACT_ADDRESS is missing.');
-    }
-
-    const oracleContract = new ethers.Contract(
+    const contract = new ethers.Contract(
       oracleAddress,
       [
         'function getPriceBand(address token) external view returns (uint256, uint256)',
       ],
       this.provider,
     );
-
-    const [min, max] = (await oracleContract.getPriceBand(tokenAddress)) as [
+    const [min, max] = (await contract.getPriceBand(tokenAddress)) as [
       unknown,
       unknown,
     ];

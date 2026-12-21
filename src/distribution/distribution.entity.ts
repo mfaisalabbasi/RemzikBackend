@@ -19,6 +19,10 @@ export enum DistributionMode {
 
 @Entity('distributions')
 @Index(['batchId', 'investor'], { unique: true })
+@Index('UQ_distributions_claim_tx_hash_not_null', ['claimTxHash'], {
+  unique: true,
+  where: '"claimTxHash" IS NOT NULL',
+})
 @Index(['asset', 'productId'])
 export class Distribution {
   @PrimaryGeneratedColumn('uuid')
@@ -60,11 +64,11 @@ export class Distribution {
   @Column({ type: 'jsonb', nullable: true })
   merkleProof!: string[];
 
-  @Column({ nullable: true })
-  claimTxHash!: string;
+  @Column({ type: 'varchar', nullable: true })
+  claimTxHash!: string | null;
 
   @Column({ type: 'timestamp', nullable: true })
-  claimedAt!: Date;
+  claimedAt!: Date | null;
 
   @Column({ nullable: true })
   batchId!: string;

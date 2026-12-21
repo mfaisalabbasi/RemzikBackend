@@ -30,7 +30,7 @@ const PROPERTY_GOVERNANCE_ABI = [
 
 const MARKETPLACE_ABI = [
   'event ListingCreated(string indexed listingId, address indexed seller, address indexed token, uint256 amount)',
-  'event ListingCancelled(string indexed listingId)',
+  'event ListingCancelled(string indexed listingId, address indexed seller)',
   'event TradeExecuted(string indexed listingId, address indexed seller, address indexed buyer, uint256 price)',
   'event OnChainTradeExecuted(string indexed listingId, address indexed buyer, uint256 unitsBought, uint256 totalCost)',
 ];
@@ -88,6 +88,14 @@ export class IndexerRouter {
 
   private formatError(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
+  }
+
+  private extractListingId(raw: unknown): string {
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object' && 'hash' in raw) {
+      return String((raw as { hash?: unknown }).hash ?? '');
+    }
+    return '';
   }
 
   async routeEvent(
@@ -204,7 +212,7 @@ export class IndexerRouter {
         switch (marketplaceParsed.name) {
           case 'ListingCreated':
             await this.marketplaceHandler.handleListingCreated(
-              String(marketplaceParsed.args['listingId']),
+              this.extractListingId(marketplaceParsed.args['listingId']),
               String(marketplaceParsed.args['seller']),
               String(marketplaceParsed.args['token']),
               marketplaceParsed.args['amount'] as string | bigint,
@@ -213,13 +221,13 @@ export class IndexerRouter {
             return 'ListingCreated';
           case 'ListingCancelled':
             await this.marketplaceHandler.handleListingCancelled(
-              String(marketplaceParsed.args['listingId']),
+              this.extractListingId(marketplaceParsed.args['listingId']),
               txHash,
             );
             return 'ListingCancelled';
           case 'TradeExecuted':
             await this.marketplaceHandler.handleTradeExecuted(
-              String(marketplaceParsed.args['listingId']),
+              this.extractListingId(marketplaceParsed.args['listingId']),
               String(marketplaceParsed.args['seller']),
               String(marketplaceParsed.args['buyer']),
               marketplaceParsed.args['price'] as string | bigint,
@@ -228,7 +236,7 @@ export class IndexerRouter {
             return 'TradeExecuted';
           case 'OnChainTradeExecuted':
             await this.marketplaceHandler.handleOnChainTradeExecuted(
-              String(marketplaceParsed.args['listingId']),
+              this.extractListingId(marketplaceParsed.args['listingId']),
               String(marketplaceParsed.args['buyer']),
               marketplaceParsed.args['unitsBought'] as string | bigint,
               marketplaceParsed.args['totalCost'] as string | bigint,

@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   Delete,
+  Headers,
   UseGuards,
   BadRequestException,
 } from '@nestjs/common';
@@ -28,9 +29,15 @@ export class ListingController {
   async prepare(
     @CurrentUser('userId') userId: string,
     @Body() dto: CreateListingDto,
+    @Headers('idempotency-key') idempotencyKeyHeader?: string,
   ) {
     if (!userId) throw new BadRequestException('User session required');
-    return await this.listingService.prepareListing(userId, dto);
+    const idempotencyKey =
+      idempotencyKeyHeader?.trim() || dto.idempotencyKey?.trim() || undefined;
+    return await this.listingService.prepareListing(userId, {
+      ...dto,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    });
   }
 
   @Post('confirm')

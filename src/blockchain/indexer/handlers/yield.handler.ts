@@ -25,6 +25,14 @@ export class YieldHandler {
     return rawBatchId;
   }
 
+  private normalizeTxHash(txHash?: string): string | null {
+    const trimmed = txHash?.trim().toLowerCase();
+    if (!trimmed || !ethers.isHexString(trimmed, 32)) {
+      return null;
+    }
+    return trimmed;
+  }
+
   async handleYieldRecorded(data: {
     batchId: string;
     propertyAddress: string;
@@ -32,8 +40,9 @@ export class YieldHandler {
     txHash: string;
   }) {
     const cleanBatchId = this.safeDecodeBatchId(data.batchId);
+    const normalizedTxHash = this.normalizeTxHash(data.txHash);
     this.logger.log(
-      `[Index] YieldRecorded on-chain: Batch=${cleanBatchId}, Property=${data.propertyAddress}, Yield=${data.totalNetYield}, Tx: ${data.txHash}`,
+      `[Index] YieldRecorded on-chain: Batch=${cleanBatchId}, Property=${data.propertyAddress}, Yield=${data.totalNetYield}, Tx: ${normalizedTxHash ?? data.txHash}`,
     );
 
     await this.dataSource.transaction(async (manager) => {
@@ -51,27 +60,30 @@ export class YieldHandler {
         return;
       }
 
-      let updatedCount = 0;
-      for (const dist of distributions) {
-        if (
-          dist.distributionMode === 'OFF_CHAIN' &&
-          dist.status !== PayoutStatus.PAID
-        ) {
-          dist.status = PayoutStatus.PAID;
-          await manager.save(dist);
-          updatedCount++;
-        }
-      }
+      const pendingOffChainIds = distributions
+        .filter(
+          (dist) =>
+            dist.distributionMode === 'OFF_CHAIN' &&
+            dist.status !== PayoutStatus.PAID,
+        )
+        .map((dist) => dist.id);
 
-      if (updatedCount === 0) {
+      if (pendingOffChainIds.length === 0) {
         this.logger.log(
           `Batch ${cleanBatchId} off-chain rows already reconciled. Skipping duplicate execution.`,
         );
         return;
       }
 
+      await manager
+        .createQueryBuilder()
+        .update(Distribution)
+        .set({ status: PayoutStatus.PAID })
+        .whereInIds(pendingOffChainIds)
+        .execute();
+
       this.logger.log(
-        `Successfully reconciled ${updatedCount} payout records for batch ${cleanBatchId} with on-chain tx: ${data.txHash}`,
+        `Successfully reconciled ${pendingOffChainIds.length} payout records for batch ${cleanBatchId} with on-chain tx: ${normalizedTxHash ?? data.txHash}`,
       );
     });
   }
@@ -88,31 +100,22 @@ export class YieldHandler {
       `[Index] YieldBatchMerkleRecorded on-chain: Batch=${cleanBatchId}, Root=${data.merkleRoot}, Tx: ${data.txHash}`,
     );
 
-    await this.dataSource.transaction(async (manager) => {
-      const distributions = await manager
-        .getRepository(Distribution)
-        .createQueryBuilder('dist')
-        .setLock('pessimistic_write')
-        .where('dist.batchId = :batchId', { batchId: cleanBatchId })
-        .getMany();
+    const onChainCount = await this.dataSource
+      .getRepository(Distribution)
+      .count({
+        where: { batchId: cleanBatchId, distributionMode: 'ON_CHAIN' as never },
+      });
 
-      if (distributions.length === 0) {
-        this.logger.warn(
-          `YieldBatchMerkleRecorded event received for batch ${cleanBatchId}, but no matching distribution records found in DB.`,
-        );
-        return;
-      }
-
-      for (const dist of distributions) {
-        if (dist.distributionMode === 'ON_CHAIN') {
-          await manager.save(dist);
-        }
-      }
-
-      this.logger.log(
-        `Merkle batch ${cleanBatchId} indexed and verified on-chain.`,
+    if (onChainCount === 0) {
+      this.logger.warn(
+        `YieldBatchMerkleRecorded event received for batch ${cleanBatchId}, but no matching ON_CHAIN distribution records found in DB.`,
       );
-    });
+      return;
+    }
+
+    this.logger.log(
+      `Merkle batch ${cleanBatchId} indexed and verified on-chain (${onChainCount} ON_CHAIN rows).`,
+    );
   }
 
   async handleYieldClaimed(data: {
@@ -122,42 +125,109 @@ export class YieldHandler {
     txHash: string;
   }) {
     const cleanBatchId = this.safeDecodeBatchId(data.batchId);
+    const normalizedTxHash = this.normalizeTxHash(data.txHash);
+    const normalizedAccount = data.account?.trim().toLowerCase();
+
     this.logger.log(
-      `[Index] YieldClaimed on-chain: Batch=${cleanBatchId}, Account=${data.account}, Amount=${data.amount}, Tx: ${data.txHash}`,
+      `[Index] YieldClaimed on-chain: Batch=${cleanBatchId}, Account=${normalizedAccount}, Amount=${data.amount}, Tx: ${normalizedTxHash ?? data.txHash}`,
     );
 
     await this.dataSource.transaction(async (manager) => {
-      const distribution = await manager
+      if (normalizedTxHash) {
+        const existingClaim = await manager.findOne(Distribution, {
+          where: { claimTxHash: normalizedTxHash },
+        });
+        if (
+          existingClaim &&
+          !(
+            existingClaim.batchId === cleanBatchId &&
+            existingClaim.status === PayoutStatus.PAID
+          )
+        ) {
+          this.logger.warn(
+            `Claim txHash ${normalizedTxHash} already bound to distribution ${existingClaim.id} (batch=${existingClaim.batchId}). Skipping conflicting replay.`,
+          );
+          return;
+        }
+      }
+
+      const target = await manager
         .getRepository(Distribution)
         .createQueryBuilder('dist')
-        .leftJoinAndSelect('dist.investor', 'investor')
-        .leftJoinAndSelect('investor.user', 'user')
-        .setLock('pessimistic_write')
+        .select('dist.id', 'id')
+        .innerJoin('dist.investor', 'investor')
+        .innerJoin('investor.user', 'user')
         .where('dist.batchId = :batchId', { batchId: cleanBatchId })
-        .andWhere('LOWER(user.walletAddress) = LOWER(:account)', {
-          account: data.account,
+        .andWhere('LOWER(user.walletAddress) = :account', {
+          account: normalizedAccount,
         })
-        .getOne();
+        .getRawOne<{ id: string }>();
 
-      if (!distribution) {
+      if (!target?.id) {
         this.logger.warn(
-          `YieldClaimed event received for batch ${cleanBatchId} and account ${data.account}, but no matching distribution row found.`,
+          `YieldClaimed event received for batch ${cleanBatchId} and account ${normalizedAccount}, but no matching distribution row found.`,
         );
         return;
       }
 
+      const distribution = await manager
+        .getRepository(Distribution)
+        .createQueryBuilder('dist')
+        .setLock('pessimistic_write')
+        .where('dist.id = :id', { id: target.id })
+        .getOne();
+
+      if (!distribution) {
+        return;
+      }
+
       if (distribution.status === PayoutStatus.PAID) {
+        if (
+          normalizedTxHash &&
+          distribution.claimTxHash &&
+          distribution.claimTxHash.toLowerCase() !== normalizedTxHash
+        ) {
+          this.logger.warn(
+            `Claim hash mismatch for distribution ${distribution.id}: existing=${distribution.claimTxHash}, incoming=${normalizedTxHash}. Ignoring.`,
+          );
+          return;
+        }
+
+        if (normalizedTxHash && !distribution.claimTxHash) {
+          distribution.claimTxHash = normalizedTxHash;
+          distribution.claimedAt = distribution.claimedAt ?? new Date();
+          await manager.save(distribution);
+        }
+
         this.logger.log(
-          `Claim for account ${data.account} in batch ${cleanBatchId} is already marked as PAID. Skipping duplicate.`,
+          `Claim for account ${normalizedAccount} in batch ${cleanBatchId} is already marked as PAID. Skipping duplicate.`,
         );
         return;
       }
 
       distribution.status = PayoutStatus.PAID;
-      await manager.save(distribution);
+      distribution.claimedAt = distribution.claimedAt ?? new Date();
+      if (normalizedTxHash) {
+        distribution.claimTxHash = normalizedTxHash;
+      }
+
+      try {
+        await manager.save(distribution);
+      } catch (err: unknown) {
+        const code =
+          (err as { code?: string; driverError?: { code?: string } })?.code ||
+          (err as { driverError?: { code?: string } })?.driverError?.code;
+        if (code === '23505') {
+          this.logger.warn(
+            `Duplicate claimTxHash ${normalizedTxHash} rejected by unique index for batch ${cleanBatchId}.`,
+          );
+          return;
+        }
+        throw err;
+      }
 
       this.logger.log(
-        `Successfully marked on-chain claim as PAID for user ${data.account} in batch ${cleanBatchId} with tx: ${data.txHash}`,
+        `Successfully marked on-chain claim as PAID for user ${normalizedAccount} in batch ${cleanBatchId} with tx: ${normalizedTxHash ?? data.txHash}`,
       );
     });
   }

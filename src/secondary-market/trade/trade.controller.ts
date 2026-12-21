@@ -3,13 +3,19 @@ import {
   Post,
   Body,
   Get,
+  Headers,
   BadRequestException,
   UseGuards,
   Param,
   Logger,
 } from '@nestjs/common';
 import { TradeService } from './trade.service';
-import { CreateTradeDto } from './dto/create-trade.dto';
+import {
+  CreateTradeDto,
+  CreateTradeIntentDto,
+  ExecuteListingTradeDto,
+  SubmitTradeTxDto,
+} from './dto/create-trade.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { JwtAuthGuard } from 'src/auth/guards/jwt.gaurd';
@@ -21,20 +27,6 @@ import { InvestorProfile } from 'src/investor/investor.entity';
 import { CurrentUser } from 'src/auth/decorators/current-user.decorator';
 import { SettlementMode } from './trade.entity';
 import { TradeStatus } from './enums/trade-status.enum';
-
-interface CreateIntentBody {
-  listingId: string;
-  settlementMode?: SettlementMode;
-}
-
-interface SubmitTxBody {
-  txHash: string;
-}
-
-interface ExecuteTradeBody {
-  settlementMode?: SettlementMode;
-  txHash?: string;
-}
 
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('secondary-market/trade')
@@ -76,7 +68,8 @@ export class TradeController {
   @Roles(UserRole.INVESTOR)
   async createIntent(
     @CurrentUser('userId') userId: string,
-    @Body() body: CreateIntentBody,
+    @Body() body: CreateTradeIntentDto,
+    @Headers('idempotency-key') idempotencyKeyHeader?: string,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
 
@@ -88,10 +81,14 @@ export class TradeController {
     if (!buyerProfile)
       throw new BadRequestException('Investor profile for buyer not found');
 
+    const idempotencyKey =
+      idempotencyKeyHeader?.trim() || body.idempotencyKey?.trim() || undefined;
+
     return this.tradeService.createTradeIntent(
       body.listingId,
       buyerProfile,
       body?.settlementMode || SettlementMode.ON_CHAIN,
+      idempotencyKey,
     );
   }
 
@@ -101,17 +98,18 @@ export class TradeController {
   async submitTransaction(
     @CurrentUser('userId') userId: string,
     @Param('id') tradeId: string,
-    @Body() body: SubmitTxBody,
+    @Body() body: SubmitTradeTxDto,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
+    const normalizedTxHash = body.txHash.trim().toLowerCase();
 
     await this.tradeService.submitOnChainTransaction(
       userId,
       tradeId,
-      body.txHash,
+      normalizedTxHash,
     );
 
-    return this.tradeService.verifyOnChainTrade(tradeId, body.txHash);
+    return this.tradeService.verifyOnChainTrade(tradeId, normalizedTxHash);
   }
 
   @Post('execute/:listingId')
@@ -120,7 +118,7 @@ export class TradeController {
   async execute(
     @CurrentUser('userId') userId: string,
     @Param('listingId') listingId: string,
-    @Body() body: ExecuteTradeBody,
+    @Body() body: ExecuteListingTradeDto,
   ) {
     if (!userId) throw new BadRequestException('Invalid user session');
 
@@ -143,7 +141,7 @@ export class TradeController {
       return this.tradeService.syncOnChainTrade(
         listingId,
         buyerProfile,
-        body.txHash,
+        body.txHash.trim().toLowerCase(),
       );
     }
 

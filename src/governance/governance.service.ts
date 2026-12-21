@@ -122,13 +122,11 @@ export class GovernanceService {
     const resolvedProductId = product?.id ?? productId ?? null;
 
     try {
-      const tx = await this.blockchainService.createProposalOnChain(
+      const receipt = await this.blockchainService.createProposalOnChain(
         governanceAddress,
         cleanDescription,
         Math.floor(numericDuration),
       );
-
-      const receipt = await tx.wait();
 
       if (!receipt || receipt.status === 0) {
         throw new BadRequestException('On-chain proposal transaction failed.');
@@ -171,7 +169,7 @@ export class GovernanceService {
         productId: resolvedProductId,
         description: cleanDescription,
         status: 'ACTIVE',
-        txHash: tx.hash,
+        txHash: receipt.hash,
       });
 
       try {
@@ -320,8 +318,13 @@ export class GovernanceService {
       ? { asset: { id: assetId }, productId }
       : { asset: { id: assetId } };
 
+    const liquidationId = `${assetId}:${productId ?? 'asset'}`;
+
     try {
-      await this.blockchainService.triggerLiquidationOnChain(governanceAddress);
+      await this.blockchainService.triggerLiquidationOnChain(
+        governanceAddress,
+        liquidationId,
+      );
 
       await this.proposalRepo.update(proposalWhere, { status: 'LIQUIDATED' });
 

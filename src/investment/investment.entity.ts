@@ -5,6 +5,7 @@ import {
   ManyToOne,
   JoinColumn,
   CreateDateColumn,
+  UpdateDateColumn,
   Index,
 } from 'typeorm';
 import { InvestorProfile } from '../investor/investor.entity';
@@ -15,6 +16,15 @@ import { SettlementMode } from './dto/create-investment.dto';
 
 @Entity('investments')
 @Index(['txHash'], { unique: true, where: '"txHash" IS NOT NULL' })
+@Index(
+  'UQ_investments_wallet_idempotency',
+  ['expectedWalletAddress', 'idempotencyKey'],
+  {
+    unique: true,
+    where:
+      '"expectedWalletAddress" IS NOT NULL AND "idempotencyKey" IS NOT NULL',
+  },
+)
 export class Investment {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -112,6 +122,9 @@ export class Investment {
   @Column({ nullable: true })
   txHash: string;
 
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  idempotencyKey?: string | null;
+
   @Column({
     type: 'varchar',
     nullable: true,
@@ -156,4 +169,7 @@ export class Investment {
 
   @CreateDateColumn()
   createdAt: Date;
+
+  @UpdateDateColumn()
+  updatedAt: Date;
 }

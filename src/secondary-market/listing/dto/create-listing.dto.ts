@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsDateString,
   IsString,
+  MaxLength,
 } from 'class-validator';
 
 export class CreateListingDto {
@@ -30,4 +31,9 @@ export class CreateListingDto {
   @IsOptional()
   @IsDateString()
   expiresAt?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  idempotencyKey?: string;
 }

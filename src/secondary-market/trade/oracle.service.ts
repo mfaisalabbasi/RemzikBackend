@@ -113,7 +113,9 @@ export class OracleService {
           max.toString(),
         )) as ChainTxReceipt;
 
-        const txHash = receipt.hash || receipt.transactionHash || '';
+        const txHash = String(receipt?.hash || receipt?.transactionHash || '')
+          .trim()
+          .toLowerCase();
 
         await this.productRepo.update(targetProduct.id, {
           lastPriceSync: new Date(),

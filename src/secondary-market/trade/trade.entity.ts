@@ -20,11 +20,20 @@ export enum SettlementMode {
 }
 
 @Entity('trades')
+@Index(['txHash'], { unique: true, where: '"txHash" IS NOT NULL' })
+@Index('UQ_trades_buyer_idempotency', ['buyerId', 'idempotencyKey'], {
+  unique: true,
+  where: '"idempotencyKey" IS NOT NULL',
+})
 export class Trade {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
+  @Column({ type: 'uuid', nullable: true })
+  buyerId?: string | null;
+
   @ManyToOne(() => InvestorProfile, { nullable: true })
+  @JoinColumn({ name: 'buyerId' })
   @Index()
   buyer: InvestorProfile;
 
@@ -73,8 +82,11 @@ export class Trade {
   @Column({ type: 'timestamp', nullable: true })
   executedAt: Date;
 
-  @Column({ nullable: true })
-  txHash: string;
+  @Column({ type: 'varchar', nullable: true })
+  txHash: string | null;
+
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  idempotencyKey?: string | null;
 
   @Column({
     type: 'enum',

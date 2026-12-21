@@ -4,7 +4,9 @@ import {
   IsNotEmpty,
   IsNumber,
   IsOptional,
+  IsString,
   IsUUID,
+  MaxLength,
   Min,
 } from 'class-validator';
 import { SettlementMode } from './create-investment.dto';
@@ -28,4 +30,9 @@ export class CreateInvestmentIntentDto {
   @IsOptional()
   @IsEthereumAddress()
   walletAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  idempotencyKey?: string;
 }
