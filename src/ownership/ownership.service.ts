@@ -138,9 +138,10 @@ export class OwnershipService {
       relations: ['asset'],
     });
 
+    // Only fall back to a legacy un-scoped row (productId IS NULL) if a tranche row wasn't found.
     if (!ownership && resolvedProductId) {
       ownership = await repo.findOne({
-        where: { investorId, assetId },
+        where: { investorId, assetId, productId: IsNull() },
         relations: ['asset'],
       });
     }
@@ -261,6 +262,14 @@ export class OwnershipService {
         `Failed to send units addition notification: ${this.formatError(err)}`,
       );
     }
+  }
+
+  async getUserUnitsForProduct(
+    userId: string,
+    assetId: string,
+    productId: string,
+  ): Promise<number> {
+    return this.getUserUnitsForAsset(userId, assetId, productId);
   }
 
   async getUserUnitsForAsset(

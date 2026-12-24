@@ -37,6 +37,10 @@ export class CreateTradeIntentDto {
   listingId: string;
 
   @IsOptional()
+  @IsString()
+  productId?: string;
+
+  @IsOptional()
   @IsEnum(SettlementMode)
   settlementMode?: SettlementMode;
 
@@ -55,6 +59,10 @@ export class SubmitTradeTxDto {
 }
 
 export class ExecuteListingTradeDto {
+  @IsOptional()
+  @IsString()
+  productId?: string;
+
   @IsOptional()
   @IsEnum(SettlementMode)
   settlementMode?: SettlementMode;

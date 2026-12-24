@@ -242,7 +242,7 @@ export class OrganizationService {
     });
 
     await transporter.sendMail({
-      from: `"Remzik Protocol" <${smtpUser}>`,
+      from: `"Remzic " <${smtpUser}>`,
       to: params.toEmail,
       subject: `Invitation to join ${params.organizationName} on Remzik Protocol`,
       text: `You have been invited to join ${params.organizationName} as ${params.role}. Open this link to review and accept: ${params.invitationUrl} (expires ${params.expiresAt.toISOString()}).`,

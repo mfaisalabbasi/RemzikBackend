@@ -1,3 +1,4 @@
+import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { AppModule } from './app.module';
@@ -14,11 +15,38 @@ async function bootstrap() {
   app.setGlobalPrefix('api');
   app.use(cookieParser());
 
+  // Local setup (kept commented for reference):
+  // app.enableCors({
+  //   origin: true,
+  //   credentials: true,
+  //   methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
+  // });
+
+  const rawOrigins = configService.get<string>('CORS_ALLOWED_ORIGINS') ?? '';
+  const allowedOrigins = rawOrigins
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
   app.enableCors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error(`Origin not allowed by CORS: ${origin}`), false);
+    },
     credentials: true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
   });
+
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
 
   app.use(helmet());
   app.use(
@@ -28,10 +56,14 @@ async function bootstrap() {
     }),
   );
 
+  app.enableShutdownHooks();
+
   const port = Number(configService.get<number>('PORT')) || 4000;
   console.log(`[3/3] Binding HTTP server to port ${port}...`);
   await app.listen(port);
-  console.log(`🚀 Backend running at http://localhost:${port}`);
+  // Local startup log (kept commented for reference):
+  // console.log(`🚀 Backend running at http://localhost:${port}`);
+  console.log(`Backend running on port ${port}`);
 }
 
 void bootstrap();

@@ -19,6 +19,9 @@ export class StorageService {
 
     this.s3 = new S3Client({
       region: this.region,
+      requestHandler: {
+        requestTimeout: 60000,
+      } as any,
       credentials: {
         accessKeyId: process.env.AWS_ACCESS_KEY_ID ?? '',
         secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? '',

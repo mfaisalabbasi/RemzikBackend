@@ -5,6 +5,10 @@ export class CreateIncomeDto {
   @IsUUID()
   assetId: string;
 
+  @IsOptional()
+  @IsString()
+  productId?: string;
+
   @IsNumber()
   @Min(0)
   grossAmount: number;

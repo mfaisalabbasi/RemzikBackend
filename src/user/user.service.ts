@@ -60,6 +60,8 @@ export interface SyncWalletResponse {
   privyUserId?: string;
 }
 
+const POST_COMMIT_TIMEOUT_MS = 5000;
+
 @Injectable()
 export class UserService {
   private readonly logger = new Logger(UserService.name);
@@ -107,6 +109,29 @@ export class UserService {
     });
   }
 
+  private async runWithTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    label: string,
+  ): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            this.logger.warn(
+              `[${label}] Timed out after ${timeoutMs}ms; continuing in background.`,
+            );
+            resolve(null);
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async provisionPrivyWalletSafe(userId: string): Promise<void> {
     try {
       await this.walletProvisionService.provisionMobileWallet(userId);
@@ -115,6 +140,35 @@ export class UserService {
         `[WalletProvision] Deferred/failed during auth for user ${userId}: ${this.formatError(err)}`,
       );
     }
+  }
+
+  private schedulePostRegistrationTasks(
+    userId: string,
+    notificationPayload: {
+      title: string;
+      message: string;
+      timestamp: Date;
+    },
+    walletPromise?: Promise<void>,
+  ): void {
+    const task = async () => {
+      if (walletPromise) {
+        await walletPromise;
+      }
+      try {
+        await this.notificationOrchestrator.buildAndSave(
+          userId,
+          'user.registered',
+          notificationPayload,
+        );
+      } catch (err: unknown) {
+        this.logger.error(
+          `Failed to send registration notification: ${this.formatError(err)}`,
+        );
+      }
+    };
+
+    void task();
   }
 
   async registerWithKyc(
@@ -178,7 +232,7 @@ export class UserService {
           if (savedUser.role === UserRole.PARTNER) {
             await this.partnerService.createProfile(
               savedUser.id,
-              { companyName: 'Remzik Partner' },
+              { companyName: 'Remzic Partner' },
               manager,
             );
           } else if (savedUser.role === UserRole.INVESTOR) {
@@ -215,7 +269,13 @@ export class UserService {
       );
 
       if (savedUserId) {
-        await this.provisionPrivyWalletSafe(savedUserId);
+        const walletProvisionPromise =
+          this.provisionPrivyWalletSafe(savedUserId);
+        await this.runWithTimeout(
+          walletProvisionPromise,
+          POST_COMMIT_TIMEOUT_MS,
+          'PrivyWalletProvision',
+        );
 
         const refreshedUser = await this.userRepo.findOne({
           where: { id: savedUserId },
@@ -224,22 +284,16 @@ export class UserService {
           result.user.walletAddress = refreshedUser.walletAddress;
         }
 
-        try {
-          await this.notificationOrchestrator.buildAndSave(
-            savedUserId,
-            'user.registered',
-            {
-              title: 'Account Registered & KYC Submitted',
-              message:
-                'Your account has been created and your verification documents are under review.',
-              timestamp: new Date(),
-            },
-          );
-        } catch (err: unknown) {
-          this.logger.error(
-            `Failed to send registration notification: ${this.formatError(err)}`,
-          );
-        }
+        this.schedulePostRegistrationTasks(
+          savedUserId,
+          {
+            title: 'Account Registered & KYC Submitted',
+            message:
+              'Your account has been created and your verification documents are under review.',
+            timestamp: new Date(),
+          },
+          walletProvisionPromise,
+        );
       }
 
       return result;
@@ -337,26 +391,28 @@ export class UserService {
       const token = this.buildAuthToken(savedUser);
       this.setAuthCookie(res, token);
 
-      await this.provisionPrivyWalletSafe(savedUser.id);
+      const walletProvisionPromise = this.provisionPrivyWalletSafe(
+        savedUser.id,
+      );
+      await this.runWithTimeout(
+        walletProvisionPromise,
+        POST_COMMIT_TIMEOUT_MS,
+        'PrivyWalletProvision',
+      );
+
       const refreshedUser = await this.userRepo.findOne({
         where: { id: savedUser.id },
       });
 
-      try {
-        await this.notificationOrchestrator.buildAndSave(
-          savedUser.id,
-          'user.registered',
-          {
-            title: 'Welcome to Remzik!',
-            message: 'Your account has been created successfully.',
-            timestamp: new Date(),
-          },
-        );
-      } catch (err: unknown) {
-        this.logger.error(
-          `Failed to send registration notification: ${this.formatError(err)}`,
-        );
-      }
+      this.schedulePostRegistrationTasks(
+        savedUser.id,
+        {
+          title: 'Welcome to Remzik!',
+          message: 'Your account has been created successfully.',
+          timestamp: new Date(),
+        },
+        walletProvisionPromise,
+      );
 
       return {
         accessToken: token,
@@ -588,7 +644,7 @@ export class UserService {
         });
 
         await transporter.sendMail({
-          from: `"Remzik Protocol" <${process.env.SMTP_USER}>`,
+          from: `"Remzic " <${process.env.SMTP_USER}>`,
           to: user.email,
           subject: 'Your Password Reset Verification Code',
           text: `Your password reset code is: ${resetToken}. It will expire in 15 minutes.`,

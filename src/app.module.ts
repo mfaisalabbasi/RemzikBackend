@@ -44,16 +44,38 @@ import { IntelligenceModule } from './intelligence/intelligence.module';
 
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        type: 'postgres',
-        host: config.get<string>('DB_HOST'),
-        port: Number(config.get<number>('DB_PORT')) || 5432,
-        username: config.get<string>('DB_USER'),
-        password: config.get<string>('DB_PASSWORD'),
-        database: config.get<string>('DB_NAME'),
-        autoLoadEntities: true,
-        synchronize: config.get<string>('NODE_ENV') !== 'production',
-      }),
+      useFactory: (config: ConfigService) => {
+        const isProd = config.get<string>('NODE_ENV') === 'production';
+        const sslEnabled = config.get<string>('DB_SSL') === 'true' || isProd;
+
+        // Local setup (kept commented for reference):
+        // return {
+        //   type: 'postgres',
+        //   host: config.get<string>('DB_HOST'),
+        //   port: Number(config.get<number>('DB_PORT')) || 5432,
+        //   username: config.get<string>('DB_USER'),
+        //   password: config.get<string>('DB_PASSWORD'),
+        //   database: config.get<string>('DB_NAME'),
+        //   autoLoadEntities: true,
+        //   synchronize: config.get<string>('NODE_ENV') !== 'production',
+        // };
+
+        return {
+          type: 'postgres',
+          host: config.get<string>('DB_HOST'),
+          port: Number(config.get<number>('DB_PORT')) || 5432,
+          username: config.get<string>('DB_USER'),
+          password: config.get<string>('DB_PASSWORD'),
+          database: config.get<string>('DB_NAME'),
+          autoLoadEntities: true,
+          synchronize: false,
+          ssl: sslEnabled ? { rejectUnauthorized: false } : false,
+          extra: {
+            max: Number(config.get<string>('DB_POOL_MAX')) || 20,
+            connectionTimeoutMillis: 10000,
+          },
+        };
+      },
     }),
 
     UserModule,

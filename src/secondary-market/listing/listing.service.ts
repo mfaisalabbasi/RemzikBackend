@@ -115,20 +115,50 @@ export class ListingService {
     return { productId: null, tokenAddress: null };
   }
 
+  private async getOwnedUnitsForScope(
+    userId: string,
+    assetId: string,
+    productId: string | null,
+  ): Promise<number> {
+    if (productId) {
+      return Number(
+        await this.ownershipService.getUserUnitsForProduct(
+          userId,
+          assetId,
+          productId,
+        ),
+      );
+    }
+
+    return Number(
+      await this.ownershipService.getUserUnitsForAsset(userId, assetId),
+    );
+  }
+
   async getReservedUnits(
     userId: string,
     assetId: string,
     productId?: string | null,
   ): Promise<number> {
-    const where: FindOptionsWhere<SecondaryMarketListing> = {
-      sellerId: userId,
-      assetId,
-      status: ListingStatus.ACTIVE,
-      ...(productId ? { productId } : {}),
-    };
+    const statuses = [ListingStatus.ACTIVE, ListingStatus.PENDING];
+    const where: FindOptionsWhere<SecondaryMarketListing>[] = productId
+      ? statuses.map((status) => ({
+          sellerId: userId,
+          assetId,
+          productId,
+          status,
+        }))
+      : statuses.map((status) => ({
+          sellerId: userId,
+          assetId,
+          status,
+        }));
 
-    const activeListings = await this.listingRepo.find({ where });
-    return activeListings.reduce((sum, l) => sum + Number(l.unitsForSale), 0);
+    const reservedListings = await this.listingRepo.find({ where });
+    return reservedListings.reduce(
+      (sum, l) => sum + Number(l.unitsForSale || 0),
+      0,
+    );
   }
 
   async createListing(
@@ -322,9 +352,10 @@ export class ListingService {
           }
           await staleQuery.execute();
 
-          const ownedUnits = await this.ownershipService.getUserUnitsForAsset(
+          const ownedUnits = await this.getOwnedUnitsForScope(
             sellerId,
             dto.assetId,
+            productId,
           );
 
           const whereClause: FindOptionsWhere<SecondaryMarketListing>[] =
@@ -375,8 +406,11 @@ export class ListingService {
           }
 
           if (Number(dto.unitsForSale) > availableUnits) {
+            const scopeLabel = productId
+              ? `tranche ${productId}`
+              : `asset ${dto.assetId}`;
             throw new BadRequestException(
-              `Insufficient available units. You own ${ownedUnits}, but have ${reservedUnits} units already listed or pending.`,
+              `Insufficient available units for ${scopeLabel}. You own ${ownedUnits}, but have ${reservedUnits} units already listed or pending.`,
             );
           }
 

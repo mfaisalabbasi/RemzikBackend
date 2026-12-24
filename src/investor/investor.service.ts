@@ -5,7 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager } from 'typeorm';
+import { Repository, EntityManager, In } from 'typeorm';
 import { InvestorProfile } from './investor.entity';
 import { User } from '../user/user.entity';
 import { Ownership } from '../ownership/ownership.entity';
@@ -14,6 +14,8 @@ import {
   DistributionMode,
 } from '../distribution/distribution.entity';
 import type { InvestmentProduct } from '../asset/investment-product.entity';
+import { SecondaryMarketListing } from 'src/secondary-market/listing/listing.entity';
+import { ListingStatus } from 'src/secondary-market/listing/enums/listing-status.enum';
 import { WalletService } from 'src/wallet/wallet.service';
 import { InvestmentService } from 'src/investment/investment.service';
 import { InvestmentStatus } from 'src/investment/enums/investment-status.enum';
@@ -101,10 +103,37 @@ export class InvestorService {
 
     if (!profile) throw new NotFoundException('Investor profile not found');
 
-    const holdings = await this.ownershipRepo.find({
-      where: { investorId: profile.id },
-      relations: ['asset', 'asset.products', 'product'],
-    });
+    const pendingCutoff = Date.now() - 10 * 60 * 1000;
+
+    const [holdings, reservedListings] = await Promise.all([
+      this.ownershipRepo.find({
+        where: { investorId: profile.id },
+        relations: ['asset', 'asset.products', 'product'],
+      }),
+      this.ownershipRepo.manager.find(SecondaryMarketListing, {
+        where: {
+          sellerId: userId,
+          status: In([ListingStatus.ACTIVE, ListingStatus.PENDING]),
+        },
+      }),
+    ]);
+
+    const reservedByScope = new Map<string, number>();
+    for (const listing of reservedListings) {
+      if (
+        listing.status === ListingStatus.PENDING &&
+        this.toTimestamp(listing.createdAt) < pendingCutoff
+      ) {
+        continue;
+      }
+
+      const scopeKey = `${listing.assetId}::${listing.productId ?? 'NULL'}`;
+      reservedByScope.set(
+        scopeKey,
+        (reservedByScope.get(scopeKey) ?? 0) +
+          Number(listing.unitsForSale || 0),
+      );
+    }
 
     return holdings
       .filter((h) => Number(h.units) > 0)
@@ -127,15 +156,23 @@ export class InvestorService {
         const resolvedProduct = matchedProduct || latestTokenized || null;
         const unitPrice = Number(resolvedProduct?.unitPrice ?? 0);
         const avgPrice = Number(holding.avgPrice ?? unitPrice ?? 0);
+        const productId = matchedProduct?.id ?? h.productId ?? null;
+
+        const quantity = Number(h.units);
+        const reservedUnits =
+          reservedByScope.get(`${h.assetId}::${productId ?? 'NULL'}`) ?? 0;
+        const availableUnits = Math.max(0, quantity - reservedUnits);
 
         return {
           id: h.id,
           assetId: h.assetId,
-          productId: matchedProduct?.id ?? h.productId ?? null,
+          productId,
           productName: matchedProduct?.productName ?? null,
           assetTitle: asset?.title || 'Real Estate Unit',
           image: asset?.image || asset?.imageUrl || '/slider/real-estate.jpg',
-          quantity: Number(h.units),
+          quantity,
+          reservedUnits,
+          availableUnits,
           avgPrice,
           currentPrice: unitPrice || avgPrice,
           pnl: 0,
