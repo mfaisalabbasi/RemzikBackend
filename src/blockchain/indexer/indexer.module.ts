@@ -9,6 +9,12 @@ import { GovernanceHandler } from './handlers/governance.handler';
 import { MarketplaceHandler } from './handlers/marketplace.handler';
 import { YieldHandler } from './handlers/yield.handler';
 import { ChainEventLog } from '../chain-event-log.entity';
+import { ChainIndexerCheckpoint } from '../entities/chain-indexer-checkpoint.entity';
+import { ChainTrackedContract } from '../entities/chain-tracked-contract.entity';
+import { ChainTokenTransfer } from '../entities/chain-token-transfer.entity';
+import { ChainWalletRecovery } from '../entities/chain-wallet-recovery.entity';
+import { ChainMarketplaceListing } from '../entities/chain-marketplace-listing.entity';
+import { ChainReconciliationFinding } from '../entities/chain-reconciliation-finding.entity';
 import { User } from '../../../src/user/user.entity';
 import { Asset } from '../../asset/asset.entity';
 import { AssetToken } from '../../tokenization/entities/asset-token.entity';
@@ -18,12 +24,18 @@ import { GovernanceProposal } from '../../governance/governance.entity';
 import { Distribution } from '../../distribution/distribution.entity';
 import { OwnershipModule } from '../../ownership/ownership.module';
 import { BlockchainModule } from '../blockchain.module';
-import { TradeModule } from '../../secondary-market/trade/trade.module'; // 👈 1. Import TradeModule to provide TradeService
+import { TradeModule } from '../../secondary-market/trade/trade.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([
       ChainEventLog,
+      ChainIndexerCheckpoint,
+      ChainTrackedContract,
+      ChainTokenTransfer,
+      ChainWalletRecovery,
+      ChainMarketplaceListing,
+      ChainReconciliationFinding,
       User,
       Asset,
       AssetToken,
@@ -34,7 +46,7 @@ import { TradeModule } from '../../secondary-market/trade/trade.module'; // 👈
     ]),
     OwnershipModule,
     BlockchainModule,
-    TradeModule, // 👈 2. Register TradeModule here so MarketplaceHandler can inject TradeService
+    TradeModule,
   ],
   providers: [
     IndexerService,

@@ -35,6 +35,7 @@ import { GovernanceModule } from './governance/governance.module';
 import { RecoveryModule } from './Recovery/recovery.module';
 import { IndexerModule } from './blockchain/indexer/indexer.module';
 import { IntelligenceModule } from './intelligence/intelligence.module';
+import { BlockchainIntelligenceModule } from './blockchain/intelligence/blockchain-intelligence.module';
 
 @Module({
   imports: [
@@ -68,7 +69,7 @@ import { IntelligenceModule } from './intelligence/intelligence.module';
           password: config.get<string>('DB_PASSWORD'),
           database: config.get<string>('DB_NAME'),
           autoLoadEntities: true,
-          synchronize: false,
+          synchronize: true,
           ssl: sslEnabled ? { rejectUnauthorized: false } : false,
           extra: {
             max: Number(config.get<string>('DB_POOL_MAX')) || 20,
@@ -106,6 +107,7 @@ import { IntelligenceModule } from './intelligence/intelligence.module';
     RecoveryModule,
     IndexerModule,
     IntelligenceModule,
+    BlockchainIntelligenceModule,
   ],
   controllers: [AppController],
   providers: [AppService],

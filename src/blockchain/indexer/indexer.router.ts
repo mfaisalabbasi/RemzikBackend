@@ -1,11 +1,22 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Interface, LogDescription } from 'ethers';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+import { ethers, Interface, LogDescription } from 'ethers';
 import { IdentityEventHandler } from './handlers/identity.handler';
 import { AssetEventHandler } from './handlers/asset.handler';
 import { InvestmentHandler } from './handlers/investment.handler';
 import { GovernanceHandler } from './handlers/governance.handler';
 import { MarketplaceHandler } from './handlers/marketplace.handler';
 import { YieldHandler } from './handlers/yield.handler';
+import { ChainTrackedContract } from '../entities/chain-tracked-contract.entity';
+import { ChainTokenTransfer } from '../entities/chain-token-transfer.entity';
+import { ChainWalletRecovery } from '../entities/chain-wallet-recovery.entity';
+import { ChainMarketplaceListing } from '../entities/chain-marketplace-listing.entity';
+import { SecondaryMarketListing } from '../../secondary-market/listing/listing.entity';
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BYTES32_REGEX = /^0x[0-9a-f]{64}$/i;
 
 const IDENTITY_REGISTRY_ABI = [
   'event IdentityUpdated(address indexed investor, bool isVerified, address indexed authorizedBy)',
@@ -29,10 +40,9 @@ const PROPERTY_GOVERNANCE_ABI = [
 ];
 
 const MARKETPLACE_ABI = [
-  'event ListingCreated(string indexed listingId, address indexed seller, address indexed token, uint256 amount)',
+  'event ListingCreated(string indexed listingId, address indexed seller, address token, address paymentToken, uint256 amount, uint256 pricePerUnit)',
   'event ListingCancelled(string indexed listingId, address indexed seller)',
-  'event TradeExecuted(string indexed listingId, address indexed seller, address indexed buyer, uint256 price)',
-  'event OnChainTradeExecuted(string indexed listingId, address indexed buyer, uint256 unitsBought, uint256 totalCost)',
+  'event TradeExecuted(string indexed listingId, address indexed seller, address indexed buyer, address paymentToken, uint256 paymentAmount, uint256 tokenAmount)',
 ];
 
 const YIELD_NOTARY_ABI = [
@@ -78,12 +88,21 @@ export class IndexerRouter {
   ];
 
   constructor(
+    private readonly dataSource: DataSource,
     private readonly identityHandler: IdentityEventHandler,
     private readonly assetHandler: AssetEventHandler,
     private readonly investmentHandler: InvestmentHandler,
     private readonly governanceHandler: GovernanceHandler,
     private readonly marketplaceHandler: MarketplaceHandler,
     private readonly yieldHandler: YieldHandler,
+    @InjectRepository(ChainTrackedContract)
+    private readonly trackedContractRepo: Repository<ChainTrackedContract>,
+    @InjectRepository(ChainTokenTransfer)
+    private readonly transferRepo: Repository<ChainTokenTransfer>,
+    @InjectRepository(ChainWalletRecovery)
+    private readonly recoveryRepo: Repository<ChainWalletRecovery>,
+    @InjectRepository(ChainMarketplaceListing)
+    private readonly listingRepo: Repository<ChainMarketplaceListing>,
   ) {}
 
   private formatError(err: unknown): string {
@@ -91,11 +110,113 @@ export class IndexerRouter {
   }
 
   private extractListingId(raw: unknown): string {
-    if (typeof raw === 'string') return raw;
+    if (typeof raw === 'string') return raw.trim();
     if (raw && typeof raw === 'object' && 'hash' in raw) {
-      return String((raw as { hash?: unknown }).hash ?? '');
+      return String((raw as { hash?: unknown }).hash ?? '')
+        .trim()
+        .toLowerCase();
     }
     return '';
+  }
+
+  private async resolveCanonicalListingId(rawId: string): Promise<string> {
+    const clean = String(rawId || '').trim();
+    if (!clean) return '';
+    if (UUID_REGEX.test(clean)) return clean;
+
+    if (BYTES32_REGEX.test(clean)) {
+      const targetHash = clean.toLowerCase();
+      try {
+        const rows = await this.dataSource
+          .getRepository(SecondaryMarketListing)
+          .createQueryBuilder('listing')
+          .select(['listing.id'])
+          .take(500)
+          .getMany();
+        const match = rows.find(
+          (r) => ethers.id(r.id).toLowerCase() === targetHash,
+        );
+        if (match) return match.id;
+      } catch {
+        // Keep topic hash fallback if Web2 table is unavailable
+      }
+    }
+
+    return clean;
+  }
+
+  private normalizeAddr(addr: string): string {
+    return String(addr || '')
+      .trim()
+      .toLowerCase();
+  }
+
+  private async upsertTrackedContract(
+    chainId: number,
+    address: string,
+    contractType: string,
+    label: string,
+  ): Promise<void> {
+    if (!ethers.isAddress(address)) return;
+    const lower = address.toLowerCase();
+    const existing = await this.trackedContractRepo.findOne({
+      where: { chainId, address: lower },
+    });
+    if (!existing) {
+      await this.trackedContractRepo.save(
+        this.trackedContractRepo.create({
+          chainId,
+          address: lower,
+          contractType,
+          label,
+          source: 'factory_event',
+          isActive: true,
+        }),
+      );
+    }
+  }
+
+  private async upsertListingProjection(params: {
+    chainId: number;
+    listingId: string;
+    lastEventType: string;
+    txHash: string;
+    blockNumber: number;
+    seller?: string;
+    tokenAddress?: string;
+    amountRaw?: bigint | string;
+    pricePerUnitRaw?: bigint | string;
+  }): Promise<void> {
+    if (!params.listingId) return;
+    const canonicalId = await this.resolveCanonicalListingId(params.listingId);
+    const existing = await this.listingRepo.findOne({
+      where: [
+        { chainId: params.chainId, listingId: canonicalId },
+        { chainId: params.chainId, listingId: params.listingId },
+      ],
+    });
+    const row =
+      existing ??
+      this.listingRepo.create({
+        chainId: params.chainId,
+        listingId: canonicalId,
+      });
+
+    row.listingId = canonicalId;
+    if (params.seller) row.seller = this.normalizeAddr(params.seller);
+    if (params.tokenAddress) {
+      row.tokenAddress = this.normalizeAddr(params.tokenAddress);
+    }
+    if (params.amountRaw !== undefined && !row.initialAmountRaw) {
+      row.initialAmountRaw = BigInt(params.amountRaw).toString();
+    }
+    if (params.pricePerUnitRaw !== undefined) {
+      row.pricePerUnitRaw = BigInt(params.pricePerUnitRaw).toString();
+    }
+    row.lastEventType = params.lastEventType;
+    row.lastTxHash = params.txHash.toLowerCase();
+    row.lastBlockNumber = String(params.blockNumber);
+    await this.listingRepo.save(row);
   }
 
   async routeEvent(
@@ -104,6 +225,8 @@ export class IndexerRouter {
     data: string,
     txHash: string,
     blockNumber: number = 0,
+    logIndex: number = 0,
+    chainId: number = 31337,
   ): Promise<string> {
     try {
       const identityParsed = this.parseLog(
@@ -135,18 +258,39 @@ export class IndexerRouter {
         topics,
         data,
       );
-      if (assetParsed) {
-        switch (assetParsed.name) {
-          case 'AssetPodDeployed':
-            await this.assetHandler.handleAssetPodDeployed(
-              String(assetParsed.args['tokenAddress']),
-              String(assetParsed.args['treasuryAddress']),
-              String(assetParsed.args['governanceAddress']),
-              String(assetParsed.args['name']),
-              txHash,
-            );
-            return 'AssetPodDeployed';
-        }
+      if (assetParsed?.name === 'AssetPodDeployed') {
+        const tokenAddress = String(assetParsed.args['tokenAddress']);
+        const treasuryAddress = String(assetParsed.args['treasuryAddress']);
+        const governanceAddress = String(assetParsed.args['governanceAddress']);
+        const name = String(assetParsed.args['name']);
+
+        await this.upsertTrackedContract(
+          chainId,
+          tokenAddress,
+          'AssetToken',
+          name,
+        );
+        await this.upsertTrackedContract(
+          chainId,
+          treasuryAddress,
+          'TreasuryVault',
+          `${name} Treasury`,
+        );
+        await this.upsertTrackedContract(
+          chainId,
+          governanceAddress,
+          'PropertyGovernance',
+          `${name} Governance`,
+        );
+
+        await this.assetHandler.handleAssetPodDeployed(
+          tokenAddress,
+          treasuryAddress,
+          governanceAddress,
+          name,
+          txHash,
+        );
+        return 'AssetPodDeployed';
       }
 
       const treasuryParsed = this.parseLog(
@@ -166,8 +310,35 @@ export class IndexerRouter {
               blockNumber,
             });
             return 'TokensReleased';
-          case 'Transfer':
+          case 'Transfer': {
+            const fromAddr = this.normalizeAddr(
+              String(treasuryParsed.args['from']),
+            );
+            const toAddr = this.normalizeAddr(
+              String(treasuryParsed.args['to']),
+            );
+            const amountRaw = BigInt(treasuryParsed.args['value']).toString();
+            const exists = await this.transferRepo.findOne({
+              where: { chainId, txHash: txHash.toLowerCase(), logIndex },
+            });
+            if (!exists) {
+              await this.transferRepo.save(
+                this.transferRepo.create({
+                  chainId,
+                  txHash: txHash.toLowerCase(),
+                  logIndex,
+                  tokenAddress: this.normalizeAddr(contractAddress),
+                  fromAddress: fromAddr,
+                  toAddress: toAddr,
+                  amountRaw,
+                  blockNumber: String(blockNumber),
+                  isMint: fromAddr === ethers.ZeroAddress,
+                  isBurn: toAddr === ethers.ZeroAddress,
+                }),
+              );
+            }
             return 'Transfer';
+          }
         }
       }
 
@@ -210,39 +381,82 @@ export class IndexerRouter {
       );
       if (marketplaceParsed) {
         switch (marketplaceParsed.name) {
-          case 'ListingCreated':
+          case 'ListingCreated': {
+            const listingId = this.extractListingId(
+              marketplaceParsed.args['listingId'],
+            );
+            const seller = String(marketplaceParsed.args['seller']);
+            const token = String(marketplaceParsed.args['token']);
+            const amount = marketplaceParsed.args['amount'] as string | bigint;
+            const pricePerUnit = marketplaceParsed.args['pricePerUnit'] as
+              | string
+              | bigint;
+            await this.upsertListingProjection({
+              chainId,
+              listingId,
+              seller,
+              tokenAddress: token,
+              amountRaw: amount,
+              pricePerUnitRaw: pricePerUnit,
+              lastEventType: 'CREATED',
+              txHash,
+              blockNumber,
+            });
             await this.marketplaceHandler.handleListingCreated(
-              this.extractListingId(marketplaceParsed.args['listingId']),
-              String(marketplaceParsed.args['seller']),
-              String(marketplaceParsed.args['token']),
-              marketplaceParsed.args['amount'] as string | bigint,
+              listingId,
+              seller,
+              token,
+              amount,
               txHash,
             );
             return 'ListingCreated';
-          case 'ListingCancelled':
+          }
+          case 'ListingCancelled': {
+            const listingId = this.extractListingId(
+              marketplaceParsed.args['listingId'],
+            );
+            await this.upsertListingProjection({
+              chainId,
+              listingId,
+              lastEventType: 'CANCELLED',
+              txHash,
+              blockNumber,
+            });
             await this.marketplaceHandler.handleListingCancelled(
-              this.extractListingId(marketplaceParsed.args['listingId']),
+              listingId,
               txHash,
             );
             return 'ListingCancelled';
-          case 'TradeExecuted':
+          }
+          case 'TradeExecuted': {
+            const listingId = this.extractListingId(
+              marketplaceParsed.args['listingId'],
+            );
+            const seller = String(marketplaceParsed.args['seller']);
+            const buyer = String(marketplaceParsed.args['buyer']);
+            const paymentAmount = marketplaceParsed.args['paymentAmount'] as
+              | string
+              | bigint;
+            const tokenAmount = marketplaceParsed.args['tokenAmount'] as
+              | string
+              | bigint;
+            await this.upsertListingProjection({
+              chainId,
+              listingId,
+              seller,
+              lastEventType: 'TRADE_EXECUTED',
+              txHash,
+              blockNumber,
+            });
             await this.marketplaceHandler.handleTradeExecuted(
-              this.extractListingId(marketplaceParsed.args['listingId']),
-              String(marketplaceParsed.args['seller']),
-              String(marketplaceParsed.args['buyer']),
-              marketplaceParsed.args['price'] as string | bigint,
+              listingId,
+              seller,
+              buyer,
+              paymentAmount || tokenAmount,
               txHash,
             );
             return 'TradeExecuted';
-          case 'OnChainTradeExecuted':
-            await this.marketplaceHandler.handleOnChainTradeExecuted(
-              this.extractListingId(marketplaceParsed.args['listingId']),
-              String(marketplaceParsed.args['buyer']),
-              marketplaceParsed.args['unitsBought'] as string | bigint,
-              marketplaceParsed.args['totalCost'] as string | bigint,
-              txHash,
-            );
-            return 'OnChainTradeExecuted';
+          }
         }
       }
 
@@ -286,11 +500,32 @@ export class IndexerRouter {
         topics,
         data,
       );
-      if (recoveryParsed) {
-        switch (recoveryParsed.name) {
-          case 'WalletRecovered':
-            return 'WalletRecovered';
+      if (recoveryParsed?.name === 'WalletRecovered') {
+        const lowerTx = txHash.toLowerCase();
+        const exists = await this.recoveryRepo.findOne({
+          where: { chainId, txHash: lowerTx, logIndex },
+        });
+        if (!exists) {
+          await this.recoveryRepo.save(
+            this.recoveryRepo.create({
+              chainId,
+              txHash: lowerTx,
+              logIndex,
+              tokenAddress: this.normalizeAddr(
+                String(recoveryParsed.args['tokenAddress']),
+              ),
+              oldWallet: this.normalizeAddr(
+                String(recoveryParsed.args['oldWallet']),
+              ),
+              newWallet: this.normalizeAddr(
+                String(recoveryParsed.args['newWallet']),
+              ),
+              amountRaw: BigInt(recoveryParsed.args['amount']).toString(),
+              blockNumber: String(blockNumber),
+            }),
+          );
         }
+        return 'WalletRecovered';
       }
 
       const oracleParsed = this.parseLog(
@@ -298,11 +533,8 @@ export class IndexerRouter {
         topics,
         data,
       );
-      if (oracleParsed) {
-        switch (oracleParsed.name) {
-          case 'BandUpdated':
-            return 'BandUpdated';
-        }
+      if (oracleParsed?.name === 'BandUpdated') {
+        return 'BandUpdated';
       }
 
       for (const item of this.allInterfaces) {

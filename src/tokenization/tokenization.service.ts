@@ -203,6 +203,7 @@ export class TokenizationService {
           product.metadataHash || 'ipfs://metadata-hash',
           registryAddress,
           asset.id,
+          product.id, // unique deploymentId per tranche
         );
 
       if (!tokenAddress || !governanceAddress || !treasuryAddress) {

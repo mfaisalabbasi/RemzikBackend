@@ -50,6 +50,8 @@ export class BlockchainService implements OnModuleInit {
   private readonly factoryAddress: string;
   private readonly marketplaceAddress: string;
   private readonly yieldNotaryAddress: string;
+  private readonly recoveryManagerAddress: string | null;
+  private readonly priceOracleAddress: string | null;
 
   private readonly privy: PrivyClient;
   private readonly chainId: number;
@@ -153,6 +155,20 @@ export class BlockchainService implements OnModuleInit {
       'YIELD_NOTARY_ADDRESS',
     );
 
+    const rawRecovery = this.configService.get<string>(
+      'RECOVERY_MANAGER_CONTRACT_ADDRESS',
+    );
+    this.recoveryManagerAddress = rawRecovery
+      ? this.normalizeAddress(rawRecovery, 'RECOVERY_MANAGER_CONTRACT_ADDRESS')
+      : null;
+
+    const rawOracle = this.configService.get<string>(
+      'PRICE_ORACLE_CONTRACT_ADDRESS',
+    );
+    this.priceOracleAddress = rawOracle
+      ? this.normalizeAddress(rawOracle, 'PRICE_ORACLE_CONTRACT_ADDRESS')
+      : null;
+
     this.registryInterface = new ethers.Interface(
       this.extractAbi(RemzikIdentityRegistryABI as AbiArtifact),
     );
@@ -206,6 +222,10 @@ export class BlockchainService implements OnModuleInit {
     return this.provider;
   }
 
+  getReadOnlyProvider(): ethers.JsonRpcProvider {
+    return this.provider;
+  }
+
   getIndexerProvider(): ethers.JsonRpcProvider {
     return this.provider;
   }
@@ -220,6 +240,18 @@ export class BlockchainService implements OnModuleInit {
 
   getMarketplaceAddress(): string {
     return this.marketplaceAddress;
+  }
+
+  getYieldNotaryAddress(): string {
+    return this.yieldNotaryAddress;
+  }
+
+  getRecoveryManagerAddress(): string | null {
+    return this.recoveryManagerAddress;
+  }
+
+  getPriceOracleAddress(): string | null {
+    return this.priceOracleAddress;
   }
 
   getRegistryAbi(): ethers.InterfaceAbi {
@@ -347,7 +379,6 @@ export class BlockchainService implements OnModuleInit {
       params.operationKey?.trim() || `${params.operationType}:${randomUUID()}`;
     const leaseDurationMs = 90_000;
 
-    // 1. Acquire DB advisory lock + upsert/lease record inside a transaction
     const record = await this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
         this.lockKey(),
@@ -447,7 +478,6 @@ export class BlockchainService implements OnModuleInit {
       return repo.save(txRow);
     });
 
-    // Fast path if already confirmed
     if (record.status === AdminTransactionStatus.CONFIRMED && record.txHash) {
       const existingReceipt = await this.provider.getTransactionReceipt(
         record.txHash,
@@ -457,7 +487,6 @@ export class BlockchainService implements OnModuleInit {
       }
     }
 
-    // 2. Estimate gas + EIP-1559 fees, then sign offline and persist signedTxHash BEFORE broadcast
     const { gasLimit, maxPriorityFeePerGas, maxFeePerGas } =
       await this.resolveGasAndFees({
         target,
@@ -488,7 +517,6 @@ export class BlockchainService implements OnModuleInit {
     record.reconciliationNote = null;
     await this.adminTxRepo.save(record);
 
-    // 3. Broadcast; on ambiguous error, reconcile by hash/nonce instead of blind reset
     let txResponse: ethers.TransactionResponse | null = null;
     try {
       txResponse = await this.provider.broadcastTransaction(signedSerialized);
@@ -531,7 +559,6 @@ export class BlockchainService implements OnModuleInit {
       );
     }
 
-    // 4. Wait for receipt; on timeout, quarantine as NEEDS_AUDIT without wiping nonce
     const timeoutMs = params.waitTimeoutMs ?? 120_000;
     let receipt: ethers.TransactionReceipt | null = null;
     try {
@@ -658,21 +685,12 @@ export class BlockchainService implements OnModuleInit {
     return this.adminTxRepo.save(record);
   }
 
-  // --- Investor / Read / Privy helpers (preserved) ---
-
   async buildInvestmentCalldata(params: {
     treasuryVaultAddress: string;
     stablecoinAddress?: string;
     amount: number | string;
     decimals?: number;
-  }): Promise<{
-    targetContract: string;
-    encodedData: string;
-    valueWei: bigint;
-    stablecoinAddress: string;
-    stablecoinAmountWei: bigint;
-    chainId: number;
-  }> {
+  }) {
     const treasuryVaultAddress = this.normalizeAddress(
       params.treasuryVaultAddress,
       'treasuryVaultAddress',
@@ -978,8 +996,6 @@ export class BlockchainService implements OnModuleInit {
     );
   }
 
-  // --- Admin write methods (all routed through submitAdminTx) ---
-
   async ensureTokenAllowance(
     tokenAddress: string,
     spenderAddress: string,
@@ -1031,16 +1047,13 @@ export class BlockchainService implements OnModuleInit {
     amount: string,
     recoveryRequestId?: string,
   ): Promise<string> {
-    const rawManagerAddress = this.configService.get<string>(
-      'RECOVERY_MANAGER_CONTRACT_ADDRESS',
-    );
-    if (!rawManagerAddress)
-      throw new Error('RECOVERY_MANAGER_CONTRACT_ADDRESS is missing.');
-
-    const recoveryManagerAddress = this.normalizeAddress(
-      rawManagerAddress,
-      'recoveryManagerAddress',
-    );
+    const recoveryManagerAddress =
+      this.recoveryManagerAddress ||
+      this.normalizeAddress(
+        this.configService.get<string>('RECOVERY_MANAGER_CONTRACT_ADDRESS') ||
+          '',
+        'RECOVERY_MANAGER_CONTRACT_ADDRESS',
+      );
     const normalizedToken = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const normalizedOldWallet = this.normalizeAddress(oldWallet, 'oldWallet');
     const normalizedNewWallet = this.normalizeAddress(newWallet, 'newWallet');
@@ -1234,11 +1247,7 @@ export class BlockchainService implements OnModuleInit {
     registryAddress: string,
     propertyId: string,
     deploymentId?: string,
-  ): Promise<{
-    tokenAddress: string;
-    treasuryAddress: string;
-    governanceAddress: string;
-  }> {
+  ) {
     await this.ensureFactoryLinked();
 
     const tokenBytecode = (RemzikAssetTokenABI as AbiArtifact).bytecode;
@@ -1359,15 +1368,12 @@ export class BlockchainService implements OnModuleInit {
     max: string,
     updateId?: string,
   ): Promise<ethers.TransactionReceipt> {
-    const oracleAddress = this.configService.get<string>(
-      'PRICE_ORACLE_CONTRACT_ADDRESS',
-    );
-    if (!oracleAddress)
-      throw new Error('PRICE_ORACLE_CONTRACT_ADDRESS is missing.');
-    const oracle = this.normalizeAddress(
-      oracleAddress,
-      'PRICE_ORACLE_CONTRACT_ADDRESS',
-    );
+    const oracle =
+      this.priceOracleAddress ||
+      this.normalizeAddress(
+        this.configService.get<string>('PRICE_ORACLE_CONTRACT_ADDRESS') || '',
+        'PRICE_ORACLE_CONTRACT_ADDRESS',
+      );
     const token = this.normalizeAddress(tokenAddress, 'tokenAddress');
 
     const iface = new ethers.Interface([
@@ -1685,11 +1691,12 @@ export class BlockchainService implements OnModuleInit {
   async getPriceBand(
     tokenAddress: string,
   ): Promise<{ min: bigint; max: bigint }> {
-    const oracleAddress = this.configService.get<string>(
-      'PRICE_ORACLE_CONTRACT_ADDRESS',
-    );
-    if (!oracleAddress)
-      throw new Error('PRICE_ORACLE_CONTRACT_ADDRESS is missing.');
+    const oracleAddress =
+      this.priceOracleAddress ||
+      this.normalizeAddress(
+        this.configService.get<string>('PRICE_ORACLE_CONTRACT_ADDRESS') || '',
+        'PRICE_ORACLE_CONTRACT_ADDRESS',
+      );
     const contract = new ethers.Contract(
       oracleAddress,
       [
