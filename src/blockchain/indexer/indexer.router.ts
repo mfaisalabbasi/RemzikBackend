@@ -29,6 +29,7 @@ const ASSET_FACTORY_ABI = [
 
 const TREASURY_OR_TOKEN_ABI = [
   'event TokensReleased(address indexed token, address indexed recipient, uint256 amount)',
+  'event StablecoinDeposited(address indexed buyer, uint256 indexed propertyId, address indexed stablecoin, uint256 stablecoinAmount, uint256 tokensTransferred, uint256 timestamp)',
   'event Transfer(address indexed from, address indexed to, uint256 value)',
 ];
 
@@ -109,6 +110,12 @@ export class IndexerRouter {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private normalizeTxHash(txHash: string): string {
+    return String(txHash || '')
+      .trim()
+      .toLowerCase();
+  }
+
   private extractListingId(raw: unknown): string {
     if (typeof raw === 'string') return raw.trim();
     if (raw && typeof raw === 'object' && 'hash' in raw) {
@@ -119,10 +126,23 @@ export class IndexerRouter {
     return '';
   }
 
-  private async resolveCanonicalListingId(rawId: string): Promise<string> {
+  private async resolveCanonicalListingId(
+    rawId: string,
+    txHash?: string,
+  ): Promise<string> {
     const clean = String(rawId || '').trim();
     if (!clean) return '';
     if (UUID_REGEX.test(clean)) return clean;
+
+    const projection = await this.listingRepo.findOne({
+      where: [
+        { listingId: clean },
+        ...(txHash ? [{ lastTxHash: txHash }] : []),
+      ],
+    });
+    if (projection?.listingId && UUID_REGEX.test(projection.listingId)) {
+      return projection.listingId;
+    }
 
     if (BYTES32_REGEX.test(clean)) {
       const targetHash = clean.toLowerCase();
@@ -131,7 +151,8 @@ export class IndexerRouter {
           .getRepository(SecondaryMarketListing)
           .createQueryBuilder('listing')
           .select(['listing.id'])
-          .take(500)
+          .orderBy('listing.createdAt', 'DESC')
+          .take(2000)
           .getMany();
         const match = rows.find(
           (r) => ethers.id(r.id).toLowerCase() === targetHash,
@@ -179,6 +200,7 @@ export class IndexerRouter {
   private async upsertListingProjection(params: {
     chainId: number;
     listingId: string;
+    canonicalListingId: string;
     lastEventType: string;
     txHash: string;
     blockNumber: number;
@@ -187,11 +209,10 @@ export class IndexerRouter {
     amountRaw?: bigint | string;
     pricePerUnitRaw?: bigint | string;
   }): Promise<void> {
-    if (!params.listingId) return;
-    const canonicalId = await this.resolveCanonicalListingId(params.listingId);
+    if (!params.canonicalListingId) return;
     const existing = await this.listingRepo.findOne({
       where: [
-        { chainId: params.chainId, listingId: canonicalId },
+        { chainId: params.chainId, listingId: params.canonicalListingId },
         { chainId: params.chainId, listingId: params.listingId },
       ],
     });
@@ -199,10 +220,10 @@ export class IndexerRouter {
       existing ??
       this.listingRepo.create({
         chainId: params.chainId,
-        listingId: canonicalId,
+        listingId: params.canonicalListingId,
       });
 
-    row.listingId = canonicalId;
+    row.listingId = params.canonicalListingId;
     if (params.seller) row.seller = this.normalizeAddr(params.seller);
     if (params.tokenAddress) {
       row.tokenAddress = this.normalizeAddr(params.tokenAddress);
@@ -214,7 +235,7 @@ export class IndexerRouter {
       row.pricePerUnitRaw = BigInt(params.pricePerUnitRaw).toString();
     }
     row.lastEventType = params.lastEventType;
-    row.lastTxHash = params.txHash.toLowerCase();
+    row.lastTxHash = params.txHash;
     row.lastBlockNumber = String(params.blockNumber);
     await this.listingRepo.save(row);
   }
@@ -228,6 +249,7 @@ export class IndexerRouter {
     logIndex: number = 0,
     chainId: number = 31337,
   ): Promise<string> {
+    const normalizedTx = this.normalizeTxHash(txHash);
     try {
       const identityParsed = this.parseLog(
         this.identityInterface,
@@ -240,14 +262,14 @@ export class IndexerRouter {
             await this.identityHandler.handleIdentityUpdated(
               String(identityParsed.args['investor']),
               Boolean(identityParsed.args['isVerified']),
-              txHash,
+              normalizedTx,
             );
             return 'IdentityUpdated';
           case 'IdentityFreezeToggled':
             await this.identityHandler.handleIdentityFreezeToggled(
               String(identityParsed.args['investor']),
               Boolean(identityParsed.args['isFrozen']),
-              txHash,
+              normalizedTx,
             );
             return 'IdentityFreezeToggled';
         }
@@ -288,7 +310,7 @@ export class IndexerRouter {
           treasuryAddress,
           governanceAddress,
           name,
-          txHash,
+          normalizedTx,
         );
         return 'AssetPodDeployed';
       }
@@ -301,15 +323,26 @@ export class IndexerRouter {
       if (treasuryParsed) {
         switch (treasuryParsed.name) {
           case 'TokensReleased':
-            await this.investmentHandler.handleEvent({
-              tokenAddress: String(treasuryParsed.args['token']),
-              treasuryAddress: contractAddress,
-              recipientWallet: String(treasuryParsed.args['recipient']),
-              amountUnits: String(treasuryParsed.args['amount']),
-              txHash,
-              blockNumber,
-            });
+            try {
+              await this.investmentHandler.handleEvent({
+                tokenAddress: String(treasuryParsed.args['token']),
+                treasuryAddress: contractAddress,
+                recipientWallet: String(treasuryParsed.args['recipient']),
+                amountUnits: String(treasuryParsed.args['amount']),
+                txHash: normalizedTx,
+                blockNumber,
+              });
+            } catch (err: unknown) {
+              throw new Error(
+                `INDEXER_RETRY:TokensReleased:${this.formatError(err)}`,
+              );
+            }
             return 'TokensReleased';
+          case 'StablecoinDeposited':
+            this.logger.debug(
+              `StablecoinDeposited | vault=${this.normalizeAddr(contractAddress)} buyer=${this.normalizeAddr(String(treasuryParsed.args['buyer']))} stablecoin=${this.normalizeAddr(String(treasuryParsed.args['stablecoin']))} stablecoinAmount=${String(treasuryParsed.args['stablecoinAmount'])} tokensTransferred=${String(treasuryParsed.args['tokensTransferred'])} tx=${normalizedTx}`,
+            );
+            return 'StablecoinDeposited';
           case 'Transfer': {
             const fromAddr = this.normalizeAddr(
               String(treasuryParsed.args['from']),
@@ -319,13 +352,13 @@ export class IndexerRouter {
             );
             const amountRaw = BigInt(treasuryParsed.args['value']).toString();
             const exists = await this.transferRepo.findOne({
-              where: { chainId, txHash: txHash.toLowerCase(), logIndex },
+              where: { chainId, txHash: normalizedTx, logIndex },
             });
             if (!exists) {
               await this.transferRepo.save(
                 this.transferRepo.create({
                   chainId,
-                  txHash: txHash.toLowerCase(),
+                  txHash: normalizedTx,
                   logIndex,
                   tokenAddress: this.normalizeAddr(contractAddress),
                   fromAddress: fromAddr,
@@ -354,7 +387,7 @@ export class IndexerRouter {
               proposalId: String(governanceParsed.args['proposalId']),
               assetAddress: contractAddress,
               description: String(governanceParsed.args['description']),
-              txHash,
+              txHash: normalizedTx,
               blockNumber,
             });
             return 'ProposalCreated';
@@ -364,7 +397,7 @@ export class IndexerRouter {
               voterWallet: String(governanceParsed.args['voter']),
               support: Boolean(governanceParsed.args['support']),
               weight: String(governanceParsed.args['weight']),
-              txHash,
+              txHash: normalizedTx,
             });
             return 'Voted';
           case 'ProposalExecuted':
@@ -382,8 +415,12 @@ export class IndexerRouter {
       if (marketplaceParsed) {
         switch (marketplaceParsed.name) {
           case 'ListingCreated': {
-            const listingId = this.extractListingId(
+            const rawListingId = this.extractListingId(
               marketplaceParsed.args['listingId'],
+            );
+            const canonicalListingId = await this.resolveCanonicalListingId(
+              rawListingId,
+              normalizedTx,
             );
             const seller = String(marketplaceParsed.args['seller']);
             const token = String(marketplaceParsed.args['token']);
@@ -393,67 +430,82 @@ export class IndexerRouter {
               | bigint;
             await this.upsertListingProjection({
               chainId,
-              listingId,
+              listingId: rawListingId,
+              canonicalListingId,
               seller,
               tokenAddress: token,
               amountRaw: amount,
               pricePerUnitRaw: pricePerUnit,
               lastEventType: 'CREATED',
-              txHash,
+              txHash: normalizedTx,
               blockNumber,
             });
             await this.marketplaceHandler.handleListingCreated(
-              listingId,
+              canonicalListingId,
               seller,
               token,
               amount,
-              txHash,
+              normalizedTx,
             );
             return 'ListingCreated';
           }
           case 'ListingCancelled': {
-            const listingId = this.extractListingId(
+            const rawListingId = this.extractListingId(
               marketplaceParsed.args['listingId'],
+            );
+            const canonicalListingId = await this.resolveCanonicalListingId(
+              rawListingId,
+              normalizedTx,
             );
             await this.upsertListingProjection({
               chainId,
-              listingId,
+              listingId: rawListingId,
+              canonicalListingId,
               lastEventType: 'CANCELLED',
-              txHash,
+              txHash: normalizedTx,
               blockNumber,
             });
             await this.marketplaceHandler.handleListingCancelled(
-              listingId,
-              txHash,
+              canonicalListingId,
+              normalizedTx,
             );
             return 'ListingCancelled';
           }
           case 'TradeExecuted': {
-            const listingId = this.extractListingId(
+            const rawListingId = this.extractListingId(
               marketplaceParsed.args['listingId'],
+            );
+            const canonicalListingId = await this.resolveCanonicalListingId(
+              rawListingId,
+              normalizedTx,
             );
             const seller = String(marketplaceParsed.args['seller']);
             const buyer = String(marketplaceParsed.args['buyer']);
-            const paymentAmount = marketplaceParsed.args['paymentAmount'] as
-              | string
-              | bigint;
-            const tokenAmount = marketplaceParsed.args['tokenAmount'] as
-              | string
-              | bigint;
+            const paymentAmount = BigInt(
+              marketplaceParsed.args['paymentAmount'] ?? 0,
+            );
+            const tokenAmount = BigInt(
+              marketplaceParsed.args['tokenAmount'] ?? 0,
+            );
             await this.upsertListingProjection({
               chainId,
-              listingId,
+              listingId: rawListingId,
+              canonicalListingId,
               seller,
               lastEventType: 'TRADE_EXECUTED',
-              txHash,
+              txHash: normalizedTx,
               blockNumber,
             });
+            const amountForHandler =
+              paymentAmount > 0n
+                ? paymentAmount.toString()
+                : tokenAmount.toString();
             await this.marketplaceHandler.handleTradeExecuted(
-              listingId,
+              canonicalListingId,
               seller,
               buyer,
-              paymentAmount || tokenAmount,
-              txHash,
+              amountForHandler,
+              normalizedTx,
             );
             return 'TradeExecuted';
           }
@@ -472,7 +524,7 @@ export class IndexerRouter {
               batchId: String(yieldParsed.args['batchId']),
               propertyAddress: String(yieldParsed.args['property']),
               totalNetYield: String(yieldParsed.args['amount']),
-              txHash,
+              txHash: normalizedTx,
             });
             return 'YieldRecorded';
           case 'YieldBatchMerkleRecorded':
@@ -481,7 +533,7 @@ export class IndexerRouter {
               propertyAddress: String(yieldParsed.args['property']),
               merkleRoot: String(yieldParsed.args['merkleRoot']),
               totalAmount: String(yieldParsed.args['totalAmount']),
-              txHash,
+              txHash: normalizedTx,
             });
             return 'YieldBatchMerkleRecorded';
           case 'YieldClaimed':
@@ -489,7 +541,7 @@ export class IndexerRouter {
               batchId: String(yieldParsed.args['batchId']),
               account: String(yieldParsed.args['account']),
               amount: String(yieldParsed.args['amount']),
-              txHash,
+              txHash: normalizedTx,
             });
             return 'YieldClaimed';
         }
@@ -501,15 +553,14 @@ export class IndexerRouter {
         data,
       );
       if (recoveryParsed?.name === 'WalletRecovered') {
-        const lowerTx = txHash.toLowerCase();
         const exists = await this.recoveryRepo.findOne({
-          where: { chainId, txHash: lowerTx, logIndex },
+          where: { chainId, txHash: normalizedTx, logIndex },
         });
         if (!exists) {
           await this.recoveryRepo.save(
             this.recoveryRepo.create({
               chainId,
-              txHash: lowerTx,
+              txHash: normalizedTx,
               logIndex,
               tokenAddress: this.normalizeAddr(
                 String(recoveryParsed.args['tokenAddress']),
@@ -544,8 +595,11 @@ export class IndexerRouter {
         }
       }
     } catch (err: unknown) {
+      if (err instanceof Error && err.message.startsWith('INDEXER_RETRY:')) {
+        throw err;
+      }
       this.logger.error(
-        `Failed to route event for tx ${txHash}: ${this.formatError(err)}`,
+        `Failed to route event for tx ${normalizedTx}: ${this.formatError(err)}`,
       );
     }
 

@@ -172,37 +172,6 @@ export class InvestmentController {
     @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
   ) {
-    const current = await this.investmentService.getLiveStatus(
-      id,
-      req.user.userId,
-    );
-
-    if (
-      current &&
-      (current.status === InvestmentStatus.PENDING ||
-        current.status === InvestmentStatus.PROCESSING) &&
-      current.txHash &&
-      (await this.isQueueAvailable())
-    ) {
-      await this.investmentQueue.add(
-        'verify-onchain-investment',
-        {
-          investmentId: id,
-          txHash: current.txHash,
-        },
-        {
-          jobId: `onchain-poll-${id}-${current.txHash.toLowerCase()}`,
-          attempts: 15,
-          backoff: {
-            type: 'fixed',
-            delay: 5000,
-          },
-          removeOnComplete: true,
-          removeOnFail: false,
-        },
-      );
-    }
-
-    return current;
+    return this.investmentService.getLiveStatus(id, req.user.userId);
   }
 }

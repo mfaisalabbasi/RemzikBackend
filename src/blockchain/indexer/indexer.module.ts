@@ -19,6 +19,7 @@ import { User } from '../../../src/user/user.entity';
 import { Asset } from '../../asset/asset.entity';
 import { AssetToken } from '../../tokenization/entities/asset-token.entity';
 import { Investment } from '../../investment/investment.entity';
+import { SettlementEffect } from '../../investment/settlement-effect.entity';
 import { InvestorProfile } from '../../investor/investor.entity';
 import { GovernanceProposal } from '../../governance/governance.entity';
 import { Distribution } from '../../distribution/distribution.entity';
@@ -40,6 +41,7 @@ import { TradeModule } from '../../secondary-market/trade/trade.module';
       Asset,
       AssetToken,
       Investment,
+      SettlementEffect,
       InvestorProfile,
       GovernanceProposal,
       Distribution,

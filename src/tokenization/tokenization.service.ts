@@ -8,6 +8,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Mutex } from 'async-mutex';
+import { ethers } from 'ethers';
 import { AssetToken } from './entities/asset-token.entity';
 import { Asset } from '../asset/asset.entity';
 import { InvestmentProduct } from '../asset/investment-product.entity';
@@ -40,6 +41,69 @@ export interface TokenizationResult {
   governanceAddress: string | null;
   offeringStatus: OfferingStatus;
   message: string;
+}
+
+interface AssetWithStablecoin extends Asset {
+  stablecoinAddress?: string | null;
+}
+
+function buildRemzicTokenMetadata(params: {
+  assetTitle: string;
+  trancheName?: string | null;
+  explicitSymbol?: string | null;
+  productId: string;
+}) {
+  const cleanAsset = (params.assetTitle || 'Prop')
+    .replace(/[^A-Za-z0-9 ]+/g, ' ')
+    .trim();
+  const assetWords = cleanAsset.split(/\s+/).filter(Boolean);
+  const shortAsset =
+    assetWords
+      .slice(0, 2)
+      .map((w) => w.slice(0, 6))
+      .join(' ') || 'Prop';
+
+  const trancheRaw = (params.trancheName || 'T1').toLowerCase();
+  const trancheTag = trancheRaw.includes('income')
+    ? 'Inc'
+    : trancheRaw.includes('growth')
+      ? 'Grw'
+      : trancheRaw.includes('equity')
+        ? 'Eq'
+        : trancheRaw.includes('debt')
+          ? 'Debt'
+          : trancheRaw
+              .replace(/[^a-z0-9]/g, '')
+              .slice(0, 2)
+              .toUpperCase() || 'T1';
+
+  const suffix =
+    params.productId
+      .replace(/[^A-Za-z0-9]/g, '')
+      .slice(0, 3)
+      .toUpperCase() || '001';
+
+  // Compact ERC-20 name for UI / Blockchain Intelligence
+  const tokenName = `RMZC ${shortAsset} ${trancheTag}`.slice(0, 32).trim();
+
+  const rawExplicit = (params.explicitSymbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '');
+
+  if (rawExplicit && rawExplicit !== 'RMZ' && rawExplicit !== 'RXZ') {
+    const normalized = rawExplicit.startsWith('RMZC-')
+      ? rawExplicit.slice(0, 12)
+      : `RMZC-${rawExplicit.replace(/^RMZC-?/, '').slice(0, 6)}`;
+    return { name: tokenName, symbol: normalized };
+  }
+
+  // Short dynamic symbol: e.g. "RMZC-B64" (static "RMZC-" + short unique code)
+  const dynamicCode = suffix;
+  return {
+    name: tokenName,
+    symbol: `RMZC-${dynamicCode}`,
+  };
 }
 
 @Injectable()
@@ -106,7 +170,7 @@ export class TokenizationService {
         throw new NotFoundException('Investment product not found.');
       }
 
-      const asset = product.asset;
+      const asset = product.asset as AssetWithStablecoin | null;
       if (!asset) {
         throw new BadRequestException(
           'Underlying physical asset not found for this product.',
@@ -186,8 +250,15 @@ export class TokenizationService {
         );
       }
 
+      const tokenMetadata = buildRemzicTokenMetadata({
+        assetTitle: asset.title,
+        trancheName: product.productName,
+        explicitSymbol: product.symbol,
+        productId: product.id,
+      });
+
       this.logger.log(
-        `Deploying tranche pod (Token, Treasury, Governance) for product "${product.productName}" on asset "${asset.title}"`,
+        `Deploying tranche pod (Name: "${tokenMetadata.name}", Symbol: ${tokenMetadata.symbol}, Price: ${sharePrice}) for product "${product.productName}" on asset "${asset.title}"`,
       );
 
       const totalSharesWei = (
@@ -197,8 +268,8 @@ export class TokenizationService {
 
       const { tokenAddress, treasuryAddress, governanceAddress } =
         await this.blockchainService.deployAssetContract(
-          product.productName,
-          product.symbol || 'RXZ',
+          tokenMetadata.name,
+          tokenMetadata.symbol,
           totalSharesWei,
           product.metadataHash || 'ipfs://metadata-hash',
           registryAddress,
@@ -217,6 +288,42 @@ export class TokenizationService {
       } catch (err: unknown) {
         throw new InternalServerErrorException(
           `Vault compliance whitelisting failed: ${this.formatError(err)}`,
+        );
+      }
+
+      const stablecoinDecimals = Number(
+        this.configService.get<string>('STABLECOIN_DECIMALS') || '6',
+      );
+      const stablecoinAddress =
+        asset.stablecoinAddress ||
+        this.configService.get<string>('DEFAULT_STABLECOIN_ADDRESS');
+      const priceInStableUnits = ethers.parseUnits(
+        sharePrice.toFixed(2),
+        stablecoinDecimals,
+      );
+
+      try {
+        await this.blockchainService.configureTreasuryVaultPrice({
+          treasuryVaultAddress: treasuryAddress,
+          priceInStableUnits,
+          ...(stablecoinAddress ? { stablecoinAddress } : {}),
+          operationKey: `vault-price:${product.id}:${treasuryAddress.toLowerCase()}`,
+        });
+
+        if (stablecoinAddress) {
+          const quotedTokens =
+            await this.blockchainService.previewTreasuryVaultDeposit(
+              treasuryAddress,
+              stablecoinAddress,
+              priceInStableUnits,
+            );
+          this.logger.log(
+            `Vault price verified | vault=${treasuryAddress} priceInStableUnits=${priceInStableUnits.toString()} quoteFor1Unit=${quotedTokens.toString()}`,
+          );
+        }
+      } catch (err: unknown) {
+        throw new InternalServerErrorException(
+          `Vault price configuration failed: ${this.formatError(err)}`,
         );
       }
 
@@ -273,11 +380,14 @@ export class TokenizationService {
           entityId: savedProduct.id,
           metadata: {
             assetId: asset.id,
+            tokenName: tokenMetadata.name,
+            tokenSymbol: savedProduct.symbol,
             tokenAddress: savedProduct.tokenAddress,
             treasuryAddress: savedProduct.treasuryAddress,
             governanceAddress: savedProduct.governanceAddress,
             totalShares: sharesCount,
             sharePrice,
+            priceInStableUnits: priceInStableUnits.toString(),
           },
         });
       }
@@ -297,7 +407,7 @@ export class TokenizationService {
             'product.tokenized',
             {
               title: 'Tranche Tokenized Successfully',
-              message: `Your product "${product.productName}" on "${asset.title}" has been successfully tokenized and deployed on-chain.`,
+              message: `Your product "${product.productName}" (${tokenMetadata.symbol}) on "${asset.title}" has been successfully tokenized and deployed on-chain.`,
               productId: product.id,
               assetId: asset.id,
               tokenAddress,
@@ -320,7 +430,7 @@ export class TokenizationService {
         governanceAddress: savedProduct.governanceAddress ?? null,
         offeringStatus: savedProduct.offeringStatus,
         message:
-          'Tokenization complete. Pod deployed, vault atomically funded, and Oracle synced.',
+          'Tokenization complete. Pod deployed, vault price configured, and Oracle synced.',
       };
 
       if (idempotencyScopedKey) {

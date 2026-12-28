@@ -337,15 +337,15 @@ export class BlockchainIntelligenceService {
           routes.set(routeKey, prev);
         }
 
-        const scopedVaults = contracts.filter(
+        const vaultPool = contracts.filter(
           (c) =>
             c.contractType === 'TreasuryVault' &&
-            (!tok.productId || !c.productId || c.productId === tok.productId),
+            (tok.productId
+              ? c.productId === tok.productId
+              : tok.assetId
+                ? c.assetId === tok.assetId
+                : true),
         );
-        const vaultPool =
-          scopedVaults.length > 0
-            ? scopedVaults
-            : contracts.filter((c) => c.contractType === 'TreasuryVault');
 
         const contractBalances = await Promise.all(
           contracts
@@ -860,18 +860,11 @@ export class BlockchainIntelligenceService {
         .where('t.chainId = :chainId', { chainId })
         .andWhere(
           '(LOWER(t.fromAddress) = :addr OR LOWER(t.toAddress) = :addr)',
-          {
-            addr: lower,
-          },
+          { addr: lower },
         )
         .getRawMany<{ tokenAddress: string }>(),
     ]);
 
-    // Discover all candidate ERC-20 pod/token addresses from:
-    // 1) chain_tracked_contracts (AssetToken)
-    // 2) InvestmentProduct.tokenAddress (tranche pods)
-    // 3) ChainMarketplaceListing.tokenAddress (secondary-market tokens)
-    // 4) ChainTokenTransfer rows involving this wallet
     const discovered = new Map<
       string,
       {
@@ -979,22 +972,28 @@ export class BlockchainIntelligenceService {
 
         const onChainAmountRaw =
           live?.amount !== undefined ? BigInt(live.amount).toString() : null;
-        const fallbackActive = row.lastEventType === 'CREATED';
-        const isActive =
-          live?.active !== undefined ? Boolean(live.active) : fallbackActive;
+        const onChainPricePerUnitRaw =
+          live?.pricePerUnit !== undefined
+            ? BigInt(live.pricePerUnit).toString()
+            : null;
+        const active =
+          live?.active !== undefined
+            ? Boolean(live.active)
+            : row.lastEventType === 'CREATED';
 
         return {
           listingId: row.listingId,
-          seller: live?.seller ?? row.seller,
-          tokenAddress: live?.token ?? row.tokenAddress,
-          paymentToken: live?.paymentToken ?? row.paymentToken,
+          seller: live?.seller ? String(live.seller).toLowerCase() : row.seller,
+          tokenAddress: live?.token
+            ? String(live.token).toLowerCase()
+            : row.tokenAddress,
+          paymentToken: live?.paymentToken
+            ? String(live.paymentToken).toLowerCase()
+            : null,
+          active,
           initialAmountRaw: row.initialAmountRaw,
           onChainAmountRaw,
-          pricePerUnitRaw:
-            live?.pricePerUnit !== undefined
-              ? BigInt(live.pricePerUnit).toString()
-              : row.pricePerUnitRaw,
-          active: isActive,
+          onChainPricePerUnitRaw,
           lastEventType: row.lastEventType,
           lastTxHash: row.lastTxHash,
           lastBlockNumber: row.lastBlockNumber,
@@ -1002,16 +1001,10 @@ export class BlockchainIntelligenceService {
       }),
     );
 
-    let activeListingsCount = 0;
-    let sumActiveListingAmountRaw = 0n;
-    for (const item of items) {
-      if (item.active) {
-        activeListingsCount += 1;
-        sumActiveListingAmountRaw += BigInt(
-          item.onChainAmountRaw ?? item.initialAmountRaw ?? '0',
-        );
-      }
-    }
+    const activeListings = items.filter((i) => i.active);
+    const sumActiveListingAmountRaw = activeListings
+      .reduce((sum, i) => sum + BigInt(i.onChainAmountRaw || '0'), 0n)
+      .toString();
 
     return {
       provenance: this.buildProvenance({
@@ -1020,9 +1013,8 @@ export class BlockchainIntelligenceService {
         freshness: 'live',
         contractAddress: marketplaceAddress,
       }),
-      marketplaceAddress,
-      activeListingsCount,
-      sumActiveListingAmountRaw: sumActiveListingAmountRaw.toString(),
+      activeListingsCount: activeListings.length,
+      sumActiveListingAmountRaw,
       items,
     };
   }
@@ -1032,49 +1024,27 @@ export class BlockchainIntelligenceService {
     const provider = this.blockchainService.getReadOnlyProvider();
     const startedAt = Date.now();
 
-    let rpcReachable = false;
-    let rpcLatencyMs: number | null = null;
-    let headBlock: number | null = null;
-    let errorMessage: string | null = null;
+    const [headBlock, checkpoint] = await Promise.all([
+      provider.getBlockNumber().catch(() => null),
+      this.checkpointRepo.findOne({ where: { chainId, scopeKey: 'global' } }),
+    ]);
 
-    try {
-      headBlock = await provider.getBlockNumber();
-      rpcLatencyMs = Date.now() - startedAt;
-      rpcReachable = true;
-    } catch (err: unknown) {
-      errorMessage = err instanceof Error ? err.message : String(err);
-    }
-
-    const checkpoints = await this.checkpointRepo.find({
-      where: { chainId },
-      order: { updatedAt: 'DESC' },
-    });
+    const latencyMs = Date.now() - startedAt;
+    const lastIndexed = checkpoint ? Number(checkpoint.lastIndexedBlock) : 0;
+    const lagBlocks =
+      headBlock !== null ? Math.max(0, headBlock - lastIndexed) : null;
 
     return {
       provenance: this.buildProvenance({
         blockNumber: headBlock,
-        source: 'rpc_direct',
-        freshness: rpcReachable ? 'live' : 'error',
-        errorMessage,
+        source: 'hybrid',
+        freshness: headBlock !== null ? 'live' : 'error',
       }),
-      rpcReachable,
-      rpcLatencyMs,
-      checkpoints: checkpoints.map((cp) => {
-        const indexedNum = Number(cp.lastIndexedBlock || 0);
-        const lagBlocks =
-          headBlock !== null && headBlock >= indexedNum
-            ? headBlock - indexedNum
-            : 0;
-        return {
-          scopeKey: cp.scopeKey,
-          lastIndexedBlock: cp.lastIndexedBlock,
-          lastObservedBlock: cp.lastObservedBlock,
-          lagBlocks,
-          status: cp.status,
-          lastError: cp.lastError,
-          lastRunAt: cp.lastRunAt,
-        };
-      }),
+      rpcReachable: headBlock !== null,
+      rpcLatencyMs: latencyMs,
+      headBlock,
+      lagBlocks,
+      checkpoint,
     };
   }
 
@@ -1083,10 +1053,10 @@ export class BlockchainIntelligenceService {
     const provider = this.blockchainService.getReadOnlyProvider();
     const headBlock = await provider.getBlockNumber().catch(() => null);
 
-    const items = await this.reconciliationRepo.find({
+    const findings = await this.reconciliationRepo.find({
       where: { chainId },
-      order: { comparedAt: 'DESC' },
-      take: 100,
+      order: { createdAt: 'DESC' },
+      take: 200,
     });
 
     return {
@@ -1095,7 +1065,8 @@ export class BlockchainIntelligenceService {
         source: 'indexed_event',
         freshness: 'live',
       }),
-      items,
+      findingsCount: findings.length,
+      items: findings,
     };
   }
 }

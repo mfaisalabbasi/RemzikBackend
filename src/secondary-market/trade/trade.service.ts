@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager } from 'typeorm';
+import { Repository, EntityManager, In } from 'typeorm';
 import { ethers } from 'ethers';
 import { Trade, SettlementMode } from './trade.entity';
 import { TradeStatus } from './enums/trade-status.enum';
@@ -35,9 +35,11 @@ interface TraderUserLike {
   wallet_address?: string | null;
 }
 
-interface ChainTxReceiptLike {
-  hash?: string;
-}
+const ERC20_TRANSFER_INTERFACE = new ethers.Interface([
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+]);
+
+const PENDING_LISTING_TTL_MS = 10 * 60 * 1000;
 
 @Injectable()
 export class TradeService {
@@ -65,6 +67,15 @@ export class TradeService {
     if (!err || typeof err !== 'object') return false;
     const e = err as { code?: string; driverError?: { code?: string } };
     return e.code === '23505' || e.driverError?.code === '23505';
+  }
+
+  private parseFixedUnits(value: number, decimals: number): bigint {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new BadRequestException(
+        'Invalid numeric amount for units conversion.',
+      );
+    }
+    return ethers.parseUnits(value.toFixed(decimals), decimals);
   }
 
   private async assertTraderWhitelisted(
@@ -146,6 +157,153 @@ export class TradeService {
     return targetProduct?.tokenAddress ?? undefined;
   }
 
+  private hasBuyerTokenTransfer(
+    receipt: ethers.TransactionReceipt,
+    tokenAddress: string | undefined,
+    buyerWallet: string | null | undefined,
+    sellerWallet?: string | null,
+    expectedMinAmount?: bigint,
+  ): boolean {
+    if (!tokenAddress || !buyerWallet) return false;
+    const normalizedToken = tokenAddress.toLowerCase();
+    const normalizedBuyer = buyerWallet.toLowerCase();
+    const normalizedSeller = sellerWallet ? sellerWallet.toLowerCase() : null;
+
+    let marketplaceAddress: string | null = null;
+    try {
+      const mp = this.blockchainService.getMarketplaceAddress();
+      if (mp && ethers.isAddress(mp)) {
+        marketplaceAddress = mp.toLowerCase();
+      }
+    } catch {
+      marketplaceAddress = null;
+    }
+
+    for (const log of receipt.logs) {
+      if (log.address.toLowerCase() !== normalizedToken) continue;
+      try {
+        const parsed = ERC20_TRANSFER_INTERFACE.parseLog({
+          topics: [...log.topics],
+          data: log.data,
+        });
+        if (parsed?.name !== 'Transfer') continue;
+        const from = String(parsed.args[0]).toLowerCase();
+        const to = String(parsed.args[1]).toLowerCase();
+        const value = BigInt(String(parsed.args[2]));
+
+        if (to !== normalizedBuyer || value <= 0n) continue;
+        if (expectedMinAmount !== undefined && value < expectedMinAmount) {
+          continue;
+        }
+
+        const isAllowedSender =
+          (marketplaceAddress !== null && from === marketplaceAddress) ||
+          (normalizedSeller !== null && from === normalizedSeller);
+
+        if (marketplaceAddress || normalizedSeller) {
+          if (!isAllowedSender) continue;
+        }
+
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  private async reconcileStalePendingListing(
+    manager: EntityManager,
+    listing: SecondaryMarketListing,
+  ): Promise<void> {
+    if (
+      listing.status !== ListingStatus.PENDING ||
+      listing.blockchainStatus === 'CANCELLED'
+    ) {
+      return;
+    }
+
+    const activeTrades = await manager.find(Trade, {
+      where: {
+        listingId: listing.id,
+        status: In([
+          TradeStatus.PENDING,
+          TradeStatus.LOCKED,
+          TradeStatus.DISPUTED,
+        ]),
+      },
+      order: { executedAt: 'DESC' },
+    });
+
+    const cutoff = Date.now() - PENDING_LISTING_TTL_MS;
+    const hasFreshTrade = activeTrades.some((t) => {
+      const ts = t.executedAt ? new Date(t.executedAt).getTime() : 0;
+      return ts >= cutoff;
+    });
+
+    if (!hasFreshTrade) {
+      for (const staleTrade of activeTrades) {
+        staleTrade.status = TradeStatus.CANCELLED;
+        await manager.save(Trade, staleTrade);
+      }
+      listing.status = ListingStatus.ACTIVE;
+      await manager.save(SecondaryMarketListing, listing);
+      this.logger.warn(
+        `Reconciled stale PENDING listing ${listing.id} back to ACTIVE.`,
+      );
+    }
+  }
+
+  private async validateTradePriceBand(params: {
+    tokenAddress: string | undefined;
+    listingPricePerUnit: number;
+    referenceUnitPrice: number;
+  }): Promise<void> {
+    const { tokenAddress, listingPricePerUnit, referenceUnitPrice } = params;
+
+    if (referenceUnitPrice > 0) {
+      const minAllowed = referenceUnitPrice * 0.89;
+      const maxAllowed = referenceUnitPrice * 1.11;
+      if (
+        listingPricePerUnit < minAllowed ||
+        listingPricePerUnit > maxAllowed
+      ) {
+        throw new BadRequestException(
+          `Trade rejected: Price ${listingPricePerUnit} outside permitted tranche band (${minAllowed.toFixed(4)} - ${maxAllowed.toFixed(4)}).`,
+        );
+      }
+    }
+
+    if (!tokenAddress || !this.blockchainService.getPriceOracleAddress()) {
+      return;
+    }
+
+    try {
+      const { min, max } =
+        await this.blockchainService.getPriceBand(tokenAddress);
+      if (min > 0n && max > min) {
+        const price18 = ethers.parseUnits(listingPricePerUnit.toFixed(6), 18);
+        const buffer = min / 100n;
+        const effectiveMin = min > buffer ? min - buffer : 0n;
+        const effectiveMax = max + buffer;
+
+        if (price18 < effectiveMin || price18 > effectiveMax) {
+          this.logger.warn(
+            `Oracle band mismatch | token=${tokenAddress} price18=${price18} min=${effectiveMin} max=${effectiveMax}`,
+          );
+          throw new BadRequestException(
+            'Trade rejected: Price outside permitted oracle band.',
+          );
+        }
+      }
+    } catch (oracleErr: unknown) {
+      if (oracleErr instanceof BadRequestException) throw oracleErr;
+      this.logger.warn(
+        `Oracle band skipped for ${tokenAddress}: ${this.formatError(oracleErr)}`,
+      );
+    }
+  }
+
   async createTrade(
     seller: InvestorProfile,
     dto: CreateTradeDto,
@@ -225,8 +383,13 @@ export class TradeService {
             .where('listing.id = :listingId', { listingId })
             .getOne();
 
+          if (!listing) {
+            throw new BadRequestException('Listing is no longer active.');
+          }
+
+          await this.reconcileStalePendingListing(manager, listing);
+
           if (
-            !listing ||
             listing.status !== ListingStatus.ACTIVE ||
             listing.blockchainStatus === 'CANCELLED'
           ) {
@@ -484,6 +647,14 @@ export class TradeService {
       where: { txHash: normalizedHash },
     });
     if (existingByHash && existingByHash.id !== tradeId) {
+      if (existingByHash.status === TradeStatus.COMPLETED) {
+        return {
+          success: true,
+          tradeId: existingByHash.id,
+          status: TradeStatus.COMPLETED,
+          txHash: existingByHash.txHash,
+        };
+      }
       throw new ConflictException(
         'Transaction hash is already associated with another trade.',
       );
@@ -506,6 +677,28 @@ export class TradeService {
       trade.listing?.productId ??
       this.resolveTargetProduct(trade.asset)?.id ??
       null;
+    const tokenAddress = this.resolveTokenAddress(
+      trade.asset,
+      resolvedProductId,
+      trade.listing?.tokenAddress,
+    );
+    const buyerWallet = trade.buyer?.user?.walletAddress;
+    const sellerWallet = trade.seller?.user?.walletAddress;
+    const expectedMinWei = this.parseFixedUnits(Number(trade.units), 18);
+
+    if (
+      !this.hasBuyerTokenTransfer(
+        receipt,
+        tokenAddress,
+        buyerWallet,
+        sellerWallet,
+        expectedMinWei,
+      )
+    ) {
+      throw new BadRequestException(
+        'On-chain receipt does not contain an ERC-20 Transfer of the tranche token to buyer.',
+      );
+    }
 
     const result = await this.tradeRepo.manager.transaction(
       async (manager: EntityManager) => {
@@ -559,11 +752,14 @@ export class TradeService {
         lockedTrade.settlementMode = SettlementMode.ON_CHAIN;
         const savedTrade = await manager.save(Trade, lockedTrade);
 
-        await manager.update(
-          SecondaryMarketListing,
-          { id: trade.listingId },
-          { status: ListingStatus.SOLD },
-        );
+        const targetListingId = lockedTrade.listingId || trade.listingId;
+        if (targetListingId) {
+          await manager.update(
+            SecondaryMarketListing,
+            { id: targetListingId },
+            { status: ListingStatus.SOLD },
+          );
+        }
 
         await this.auditService.log(
           {
@@ -602,6 +798,7 @@ export class TradeService {
             },
           );
         }
+
         if (trade.seller?.user?.id) {
           await this.notificationOrchestrator.buildAndSave(
             trade.seller.user.id,
@@ -669,8 +866,13 @@ export class TradeService {
             .where('listing.id = :listingId', { listingId })
             .getOne();
 
+          if (!listing) {
+            throw new BadRequestException('Listing is no longer active');
+          }
+
+          await this.reconcileStalePendingListing(manager, listing);
+
           if (
-            !listing ||
             listing.status !== ListingStatus.ACTIVE ||
             listing.blockchainStatus === 'CANCELLED'
           ) {
@@ -697,9 +899,9 @@ export class TradeService {
             listingTokenAddress,
           );
 
-          if (!asset || !tokenAddress) {
+          if (!asset) {
             throw new BadRequestException(
-              'Asset or tokenized product address not found for oracle price validation.',
+              'Asset not found for trade price validation.',
             );
           }
 
@@ -707,40 +909,23 @@ export class TradeService {
           const pricePerUnit = Number(listing.pricePerUnit);
           const totalPrice = units * pricePerUnit;
 
-          if (units <= 0) {
-            throw new BadRequestException('Invalid purchase amount');
+          if (
+            !Number.isFinite(units) ||
+            units <= 0 ||
+            !Number.isFinite(pricePerUnit) ||
+            pricePerUnit <= 0
+          ) {
+            throw new BadRequestException('Invalid purchase amount or price.');
           }
 
-          try {
-            const totalTradePriceBigInt = ethers.parseUnits(
-              totalPrice.toString(),
-              6,
-            );
-            const pricePerToken =
-              (totalTradePriceBigInt * 1000000000000n) / BigInt(units);
-
-            const { min: minPerToken, max: maxPerToken } =
-              await this.blockchainService.getPriceBand(tokenAddress);
-
-            const buffer = minPerToken / 100n;
-            const effectiveMin =
-              minPerToken > buffer ? minPerToken - buffer : 0n;
-            const effectiveMax = maxPerToken + buffer;
-
-            if (pricePerToken < effectiveMin || pricePerToken > effectiveMax) {
-              throw new BadRequestException(
-                'Off-chain trade rejected: Price outside permitted oracle band.',
-              );
-            }
-          } catch (oracleErr: unknown) {
-            if (oracleErr instanceof BadRequestException) throw oracleErr;
-            this.logger.error(
-              `Oracle price band check failed: ${this.formatError(oracleErr)}`,
-            );
-            throw new BadRequestException(
-              'Failed to verify trade price against on-chain oracle bands.',
-            );
-          }
+          const referenceUnitPrice = Number(
+            targetProduct?.unitPrice ?? listing.pricePerUnit,
+          );
+          await this.validateTradePriceBand({
+            tokenAddress,
+            listingPricePerUnit: pricePerUnit,
+            referenceUnitPrice,
+          });
 
           const sellerProfile = await this.ownershipService.getInvestorByUserId(
             listing.sellerId,
@@ -758,10 +943,7 @@ export class TradeService {
             }
             const marketplaceAddress =
               this.blockchainService.getMarketplaceAddress();
-            const requiredAllowanceWei = ethers.parseUnits(
-              totalPrice.toString(),
-              6,
-            );
+            const requiredAllowanceWei = this.parseFixedUnits(totalPrice, 6);
 
             const buyerAllowance = await this.blockchainService.getAllowance(
               stablecoinAddress,
@@ -871,9 +1053,21 @@ export class TradeService {
       relations: ['seller', 'buyer', 'asset', 'product'],
     });
     if (existingByHash && existingByHash.listingId !== listingId) {
+      if (existingByHash.status === TradeStatus.COMPLETED) {
+        return existingByHash;
+      }
       throw new ConflictException(
         'Transaction hash is already associated with another listing trade.',
       );
+    }
+
+    const provider = this.blockchainService.getProvider();
+    const receipt = await provider.getTransactionReceipt(normalizedHash);
+    if (!receipt) {
+      throw new BadRequestException('Transaction not mined yet.');
+    }
+    if (receipt.status !== 1) {
+      throw new BadRequestException('On-chain trade transaction reverted.');
     }
 
     const result = await this.tradeRepo.manager.transaction(
@@ -940,12 +1134,37 @@ export class TradeService {
           listing.productId ??
           this.resolveTargetProduct(asset, null, listing.tokenAddress)?.id ??
           null;
-
-        const totalPrice =
-          Number(listing.unitsForSale) * Number(listing.pricePerUnit);
+        const tokenAddress = this.resolveTokenAddress(
+          asset,
+          resolvedProductId,
+          listing.tokenAddress,
+        );
+        const buyerWallet = buyer.user?.walletAddress;
         const sellerProfile = await this.ownershipService.getInvestorByUserId(
           listing.sellerId,
         );
+        const sellerWallet = sellerProfile?.user?.walletAddress;
+        const expectedMinWei = this.parseFixedUnits(
+          Number(listing.unitsForSale),
+          18,
+        );
+
+        if (
+          !this.hasBuyerTokenTransfer(
+            receipt,
+            tokenAddress,
+            buyerWallet,
+            sellerWallet,
+            expectedMinWei,
+          )
+        ) {
+          throw new BadRequestException(
+            'On-chain receipt does not contain an ERC-20 Transfer of the tranche token to buyer.',
+          );
+        }
+
+        const totalPrice =
+          Number(listing.unitsForSale) * Number(listing.pricePerUnit);
 
         if (!trade) {
           const created = manager.create(Trade, {
@@ -1075,15 +1294,58 @@ export class TradeService {
         trade.listing?.productId ??
         this.resolveTargetProduct(trade.asset)?.id ??
         null;
+      const tokenAddress = this.resolveTokenAddress(
+        trade.asset,
+        resolvedProductId,
+        trade.listing?.tokenAddress,
+      );
+      const tokenDecimals = tokenAddress
+        ? await this.blockchainService
+            .getTokenDecimals(tokenAddress)
+            .catch(() => 18)
+        : 18;
+      const scaledUnitsRaw = ethers
+        .parseUnits(Number(trade.units).toString(), tokenDecimals)
+        .toString();
 
-      const receipt = (await this.blockchainService.settleTrade(
+      this.logger.log(
+        `Settling trade ${trade.id} | listing=${trade.listingId} units=${trade.units} decimals=${tokenDecimals} scaled=${scaledUnitsRaw}`,
+      );
+
+      const receipt = await this.blockchainService.settleTrade(
         trade.listingId,
         trade.seller.user.walletAddress!,
         trade.buyer.user.walletAddress!,
-        trade.units.toString(),
-      )) as ChainTxReceiptLike;
+        scaledUnitsRaw,
+        trade.id,
+      );
 
-      const normalizedTxHash = String(receipt?.hash || '')
+      if (!receipt || receipt.status !== 1) {
+        throw new BadRequestException(
+          'On-chain settlement transaction did not confirm successfully.',
+        );
+      }
+
+      const expectedMinWei = this.parseFixedUnits(
+        Number(trade.units),
+        tokenDecimals,
+      );
+      if (
+        tokenAddress &&
+        !this.hasBuyerTokenTransfer(
+          receipt,
+          tokenAddress,
+          trade.buyer.user.walletAddress,
+          trade.seller.user.walletAddress,
+          expectedMinWei,
+        )
+      ) {
+        throw new BadRequestException(
+          'Settlement receipt missing ERC-20 Transfer of tranche token to buyer wallet.',
+        );
+      }
+
+      const normalizedTxHash = String(receipt.hash || '')
         .trim()
         .toLowerCase();
 

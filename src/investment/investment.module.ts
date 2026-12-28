@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { BullModule } from '@nestjs/bull';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { Investment } from './investment.entity';
+import { SettlementEffect } from './settlement-effect.entity';
 import { InvestmentService } from './investment.service';
 import { InvestmentController } from './investment.controller';
 import { InvestmentProcessor } from './investment.processor';
@@ -22,6 +23,7 @@ import { TransactionIntent } from './transaction-intent.entity';
     KycModule,
     TypeOrmModule.forFeature([
       Investment,
+      SettlementEffect,
       InvestorProfile,
       Asset,
       AssetToken,
@@ -36,8 +38,8 @@ import { TransactionIntent } from './transaction-intent.entity';
       name: 'investment-queue',
       defaultJobOptions: {
         attempts: 3,
-        removeOnComplete: true, // Crucial: Auto-deletes finished jobs
-        removeOnFail: true, // Crucial: Auto-deletes failed jobs
+        removeOnComplete: true,
+        removeOnFail: true,
       },
     }),
   ],

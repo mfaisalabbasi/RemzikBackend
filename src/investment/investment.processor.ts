@@ -15,6 +15,16 @@ export class InvestmentProcessor {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private isTransientRpcError(message: string): boolean {
+    return (
+      message.includes('TRANSACTION_NOT_PROPAGATED') ||
+      message.includes('TRANSACTION_NOT_MINED') ||
+      message.toLowerCase().includes('timeout') ||
+      message.toLowerCase().includes('network') ||
+      message.toLowerCase().includes('server_error')
+    );
+  }
+
   @Process('process-investment')
   async handleInvestment(job: Job<{ investmentId: string }>): Promise<void> {
     const { investmentId } = job.data;
@@ -26,22 +36,13 @@ export class InvestmentProcessor {
     );
 
     try {
-      const investment = await this.investmentService.getById(investmentId);
+      const claimed =
+        await this.investmentService.claimInvestmentForProcessing(investmentId);
 
-      if (!investment) {
-        throw new Error(`Investment ${investmentId} not found.`);
-      }
-
-      if (investment.status === InvestmentStatus.CONFIRMED) {
+      if (!claimed) {
+        const current = await this.investmentService.getById(investmentId);
         this.logger.warn(
-          `[Queue] Investment ${investmentId} already confirmed. Skipping.`,
-        );
-        return;
-      }
-
-      if (investment.status === InvestmentStatus.FAILED) {
-        this.logger.warn(
-          `[Queue] Investment ${investmentId} is already FAILED. Skipping.`,
+          `[Queue] Investment ${investmentId} is ${current?.status ?? 'MISSING'}. Skipping duplicate processing.`,
         );
         return;
       }
@@ -72,10 +73,13 @@ export class InvestmentProcessor {
 
       if (isFinalAttempt) {
         try {
-          await this.investmentService.handleInvestmentFailure(
-            investmentId,
-            message,
-          );
+          const latest = await this.investmentService.getById(investmentId);
+          if (latest && latest.status !== InvestmentStatus.CONFIRMED) {
+            await this.investmentService.handleInvestmentFailure(
+              investmentId,
+              message,
+            );
+          }
         } catch (failureError: unknown) {
           const failureStack =
             failureError instanceof Error ? failureError.stack : undefined;
@@ -98,8 +102,31 @@ export class InvestmentProcessor {
     }>,
   ) {
     const { investmentId, txHash } = job.data;
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
 
-    return this.investmentService.verifyOnChainInvestment(investmentId, txHash);
+    try {
+      return await this.investmentService.verifyOnChainInvestment(
+        investmentId,
+        txHash,
+      );
+    } catch (error: unknown) {
+      const message = this.formatError(error);
+      const isTransient = this.isTransientRpcError(message);
+
+      this.logger.warn(
+        `[Queue] verify-onchain-investment ${investmentId} (tx=${txHash}, attempt ${job.attemptsMade + 1}/${maxAttempts}, transient=${isTransient}): ${message}`,
+      );
+
+      if (isFinalAttempt && !isTransient) {
+        await this.investmentService.handleInvestmentFailure(
+          investmentId,
+          `On-chain verification failed: ${message}`,
+        );
+      }
+
+      throw error;
+    }
   }
 
   @Process('expire-stale-intents')
@@ -111,7 +138,7 @@ export class InvestmentProcessor {
 
     if (expiredCount > 0) {
       this.logger.log(
-        `[Queue] Expired ${expiredCount} stale PENDING investment(s) and restored reserved shares.`,
+        `[Queue] Expired ${expiredCount} stale ON_CHAIN PENDING intent(s) and restored reserved shares.`,
       );
     }
 

@@ -18,6 +18,8 @@ import { AuditService } from 'src/audit/audit.service';
 import { AdminAction } from 'src/audit/enums/audit-action.enum';
 import { OwnershipService } from '../ownership/ownership.service';
 import { Trade } from '../secondary-market/trade/trade.entity';
+import { SecondaryMarketListing } from '../secondary-market/listing/listing.entity';
+import { ListingStatus } from '../secondary-market/listing/enums/listing-status.enum';
 import { BlockchainService } from '../blockchain/blockchain.service';
 import { TradeStatus } from 'src/secondary-market/trade/enums/trade-status.enum';
 import { NotificationOrchestrator } from 'src/notifications/notifications.orchestrator';
@@ -25,6 +27,12 @@ import { NotificationOrchestrator } from 'src/notifications/notifications.orches
 type TradeWithOptionalProduct = Omit<Trade, 'productId'> & {
   productId?: string | null;
 };
+
+const TERMINAL_STATUSES = [
+  DisputeStatus.RESOLVED_FAVOR_BUYER,
+  DisputeStatus.RESOLVED_FAVOR_SELLER,
+  DisputeStatus.REJECTED,
+];
 
 @Injectable()
 export class DisputeService {
@@ -48,56 +56,73 @@ export class DisputeService {
     return err instanceof Error ? err.message : String(err);
   }
 
+  private isPgUniqueViolation(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e.code === '23505' || e.driverError?.code === '23505';
+  }
+
   async createDispute(userId: string, dto: CreateDisputeDto): Promise<Dispute> {
-    const savedDispute = await this.dataSource.transaction(async (manager) => {
-      const existingDispute = await manager.findOne(Dispute, {
-        where: { referenceId: dto.referenceId },
-      });
+    let savedDispute: Dispute;
+    try {
+      savedDispute = await this.dataSource.transaction(async (manager) => {
+        const existingDispute = await manager.findOne(Dispute, {
+          where: { referenceId: dto.referenceId },
+          lock: { mode: 'pessimistic_write' },
+        });
 
-      if (existingDispute) {
-        throw new BadRequestException(
-          `Arbitration already exists for this transaction (Status: ${existingDispute.status}).`,
-        );
-      }
-
-      const dispute = manager.create(Dispute, {
-        userId,
-        referenceId: dto.referenceId,
-        type: dto.type,
-        reason: dto.reason,
-        status: DisputeStatus.OPEN,
-      });
-
-      const saved = await manager.save(dispute);
-
-      if (
-        dto.type === DisputeType.TRADE ||
-        dto.type === DisputeType.SECONDARY_TRADE
-      ) {
-        try {
-          await this.escrowService.disputeEscrow(dto.referenceId, manager);
-          await manager.update(Trade, dto.referenceId, {
-            status: 'DISPUTED' as TradeStatus,
-          });
-        } catch (e: unknown) {
+        if (existingDispute) {
           throw new BadRequestException(
-            `Financial link failed: ${this.formatError(e)}`,
+            `Arbitration already exists for this transaction (Status: ${existingDispute.status}).`,
           );
         }
+
+        const dispute = manager.create(Dispute, {
+          userId,
+          referenceId: dto.referenceId,
+          type: dto.type,
+          reason: dto.reason,
+          status: DisputeStatus.OPEN,
+        });
+
+        const saved = await manager.save(dispute);
+
+        if (
+          dto.type === DisputeType.TRADE ||
+          dto.type === DisputeType.SECONDARY_TRADE
+        ) {
+          try {
+            await this.escrowService.disputeEscrow(dto.referenceId, manager);
+            await manager.update(Trade, dto.referenceId, {
+              status: TradeStatus.DISPUTED,
+            });
+          } catch (e: unknown) {
+            throw new BadRequestException(
+              `Financial link failed: ${this.formatError(e)}`,
+            );
+          }
+        }
+
+        await this.auditService.log(
+          {
+            adminId: userId,
+            targetId: saved.id,
+            action: AdminAction.DISPUTE_OPENED,
+            reason: `System-level freeze initiated for ${dto.type} ID: ${dto.referenceId}`,
+          },
+          manager,
+        );
+
+        return saved;
+      });
+    } catch (err: unknown) {
+      if (this.isPgUniqueViolation(err)) {
+        throw new BadRequestException(
+          'Arbitration already exists for this transaction.',
+        );
       }
-
-      await this.auditService.log(
-        {
-          adminId: userId,
-          targetId: saved.id,
-          action: AdminAction.DISPUTE_OPENED,
-          reason: `System-level freeze initiated for ${dto.type} ID: ${dto.referenceId}`,
-        },
-        manager,
-      );
-
-      return saved;
-    });
+      throw err;
+    }
 
     try {
       await this.notificationOrchestrator.buildAndSave(
@@ -130,13 +155,7 @@ export class DisputeService {
       });
       if (!dispute) throw new NotFoundException('Dispute record not found');
 
-      if (
-        [
-          DisputeStatus.RESOLVED_FAVOR_BUYER,
-          DisputeStatus.RESOLVED_FAVOR_SELLER,
-          DisputeStatus.REJECTED,
-        ].includes(dispute.status)
-      ) {
+      if (TERMINAL_STATUSES.includes(dispute.status)) {
         throw new BadRequestException(
           'Dispute has already reached a terminal state',
         );
@@ -149,78 +168,111 @@ export class DisputeService {
       let txReceipt: ethers.TransactionReceipt | undefined;
       let txHash: string | null = null;
 
-      if (isTradeDispute) {
+      if (
+        isTradeDispute &&
+        dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER
+      ) {
         const trade = await this.tradeRepo.findOne({
           where: { id: dispute.referenceId },
-          relations: ['seller', 'seller.user', 'buyer', 'buyer.user', 'asset'],
+          relations: [
+            'seller',
+            'seller.user',
+            'buyer',
+            'buyer.user',
+            'asset',
+            'asset.products',
+            'listing',
+          ],
         });
 
         if (!trade) {
           throw new BadRequestException('Trade not found');
         }
 
-        if (dto.status === DisputeStatus.RESOLVED_FAVOR_SELLER) {
-          const sellerAddr = trade.seller?.user?.walletAddress;
-          const buyerAddr = trade.buyer?.user?.walletAddress;
+        const sellerAddr = trade.seller?.user?.walletAddress;
+        const buyerAddr = trade.buyer?.user?.walletAddress;
 
-          if (!sellerAddr || !buyerAddr) {
-            throw new BadRequestException(
-              'Trade participants lack valid wallet addresses.',
-            );
-          }
-
-          const tokenAmount = String(trade.units);
-          this.logger.log(
-            `Initiating on-chain settlement for listingId=${String(trade.listingId)}, tokenAmount=${tokenAmount}`,
+        if (!sellerAddr || !buyerAddr) {
+          throw new BadRequestException(
+            'Trade participants lack valid wallet addresses.',
           );
+        }
 
-          try {
-            const receipt = await this.blockchainService.settleTrade(
-              String(trade.listingId),
-              sellerAddr,
-              buyerAddr,
-              tokenAmount,
-            );
-            if (!receipt) {
-              throw new BadRequestException(
-                'Missing blockchain transaction receipt.',
-              );
-            }
-            txReceipt = receipt;
-            txHash = receipt.hash;
-            this.logger.log(`On-chain settlement succeeded. TX: ${txHash}`);
-          } catch (blockchainErr: unknown) {
-            this.logger.error(
-              'RAW BLOCKCHAIN SETTLEMENT ERROR:',
-              blockchainErr,
-            );
-            const errObj = blockchainErr as {
-              reason?: string;
-              message?: string;
-            };
+        const tokenAddress =
+          trade.listing?.tokenAddress ||
+          trade.asset?.products?.find((p) => p.id === trade.productId)
+            ?.tokenAddress;
+        const tokenDecimals = tokenAddress
+          ? await this.blockchainService
+              .getTokenDecimals(tokenAddress)
+              .catch(() => 18)
+          : 18;
+        const scaledUnitsRaw = ethers
+          .parseUnits(Number(trade.units).toString(), tokenDecimals)
+          .toString();
+
+        this.logger.log(
+          `Initiating on-chain settlement for listingId=${String(trade.listingId)}, units=${trade.units}, scaled=${scaledUnitsRaw}`,
+        );
+
+        try {
+          const receipt = await this.blockchainService.settleTrade(
+            String(trade.listingId),
+            sellerAddr,
+            buyerAddr,
+            scaledUnitsRaw,
+            trade.id,
+          );
+          if (!receipt || receipt.status !== 1) {
             throw new BadRequestException(
-              `On-chain release failed: ${errObj.reason || errObj.message || this.formatError(blockchainErr)}`,
+              'Missing or failed blockchain transaction receipt.',
             );
           }
+          txReceipt = receipt;
+          txHash =
+            String(receipt.hash || '')
+              .trim()
+              .toLowerCase() || null;
+          this.logger.log(`On-chain settlement succeeded. TX: ${txHash}`);
+        } catch (blockchainErr: unknown) {
+          this.logger.error('RAW BLOCKCHAIN SETTLEMENT ERROR:', blockchainErr);
+          const errObj = blockchainErr as { reason?: string; message?: string };
+          throw new BadRequestException(
+            `On-chain release failed: ${errObj.reason || errObj.message || this.formatError(blockchainErr)}`,
+          );
         }
       }
 
       const updatedDispute = await this.dataSource.transaction(
         async (manager) => {
-          if (isTradeDispute) {
-            await this.handleFinancialResolution(
-              dispute.referenceId,
-              dto.status,
-              manager,
-              txReceipt,
+          const lockedDispute = await manager.findOne(Dispute, {
+            where: { id: disputeId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!lockedDispute) {
+            throw new NotFoundException('Dispute record not found');
+          }
+          if (TERMINAL_STATUSES.includes(lockedDispute.status)) {
+            throw new BadRequestException(
+              'Dispute has already reached a terminal state',
             );
           }
 
-          dispute.status = dto.status;
-          dispute.adminNote = dto.adminNote;
-          dispute.adminId = adminId;
-          dispute.resolvedAt = new Date();
-          const saved = await manager.save(dispute);
+          if (isTradeDispute) {
+            await this.handleFinancialResolution(
+              lockedDispute.referenceId,
+              dto.status,
+              manager,
+              txReceipt,
+              txHash,
+            );
+          }
+
+          lockedDispute.status = dto.status;
+          lockedDispute.adminNote = dto.adminNote;
+          lockedDispute.adminId = adminId;
+          lockedDispute.resolvedAt = new Date();
+          const saved = await manager.save(Dispute, lockedDispute);
 
           await this.auditService.log(
             {
@@ -263,8 +315,18 @@ export class DisputeService {
     targetStatus: DisputeStatus,
     manager: EntityManager,
     receipt?: ethers.TransactionReceipt,
+    normalizedTxHash?: string | null,
   ): Promise<void> {
-    const trade = (await manager.getRepository(Trade).findOne({
+    const tradeRepo = manager.getRepository(Trade);
+
+    // Lock the Trade row alone first (PostgreSQL forbids FOR UPDATE on LEFT JOINs).
+    const lockedTrade = await tradeRepo.findOne({
+      where: { id: referenceId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!lockedTrade) throw new BadRequestException('Trade not found');
+
+    const trade = (await tradeRepo.findOne({
       where: { id: referenceId },
       relations: ['buyer', 'buyer.user', 'seller', 'seller.user', 'asset'],
     })) as TradeWithOptionalProduct | null;
@@ -272,13 +334,21 @@ export class DisputeService {
     if (!trade) throw new BadRequestException('Trade not found');
 
     const productId = trade.productId ?? null;
+    const listingId = lockedTrade.listingId ?? trade.listingId;
 
     switch (targetStatus) {
       case DisputeStatus.RESOLVED_FAVOR_BUYER:
         await this.escrowService.refundEscrowByTradeId(referenceId, manager);
-        await manager.update(Trade, referenceId, {
-          status: TradeStatus.COMPLETED,
+        await tradeRepo.update(referenceId, {
+          status: TradeStatus.CANCELLED,
         });
+        if (listingId) {
+          await manager.update(
+            SecondaryMarketListing,
+            { id: listingId },
+            { status: ListingStatus.ACTIVE },
+          );
+        }
         break;
 
       case DisputeStatus.RESOLVED_FAVOR_SELLER:
@@ -308,10 +378,17 @@ export class DisputeService {
             productId,
           );
 
-          await manager.update(Trade, referenceId, {
-            txHash: receipt.hash,
+          await tradeRepo.update(referenceId, {
+            txHash: normalizedTxHash ?? receipt.hash.toLowerCase(),
             status: TradeStatus.COMPLETED,
           });
+          if (listingId) {
+            await manager.update(
+              SecondaryMarketListing,
+              { id: listingId },
+              { status: ListingStatus.SOLD },
+            );
+          }
           this.logger.log('Local financial resolution completed successfully.');
         } catch (dbErr: unknown) {
           this.logger.error('DB FINANCIAL RESOLUTION ERROR:', dbErr);

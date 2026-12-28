@@ -4,6 +4,6 @@ import { TradeLockService } from './trade-lock.service';
 
 @Module({
   providers: [TradeLockService],
-  exports: [TradeLockService], // ✅ allow other modules to use it
+  exports: [TradeLockService],
 })
 export class TradeLockModule {}

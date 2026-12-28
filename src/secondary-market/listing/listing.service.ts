@@ -312,6 +312,26 @@ export class ListingService {
         dto.productId,
       );
 
+      const listingPrice = Number(dto.pricePerUnit);
+      if (!Number.isFinite(listingPrice) || listingPrice <= 0) {
+        throw new BadRequestException(
+          'Listing price per unit must be greater than zero.',
+        );
+      }
+
+      const tranche = productId
+        ? await this.productRepo.findOne({ where: { id: productId } })
+        : null;
+      const referenceUnitPrice = Number(tranche?.unitPrice ?? 0);
+      if (referenceUnitPrice > 0) {
+        const ratio = listingPrice / referenceUnitPrice;
+        if (ratio < 0.25 || ratio > 4) {
+          this.logger.warn(
+            `Listing price outlier | listing=${listingPrice} trancheUnitPrice=${referenceUnitPrice} productId=${productId}`,
+          );
+        }
+      }
+
       try {
         return await this.listingRepo.manager.transaction(async (manager) => {
           if (idempotencyKey) {

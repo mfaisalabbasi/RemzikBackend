@@ -1,8 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ConflictException } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { ethers } from 'ethers';
 import { SecondaryMarketListing } from '../../../secondary-market/listing/listing.entity';
 import { ListingStatus } from '../../../secondary-market/listing/enums/listing-status.enum';
+import { Trade } from '../../../secondary-market/trade/trade.entity';
+import { TradeStatus } from '../../../secondary-market/trade/enums/trade-status.enum';
 import { TradeService } from '../../../secondary-market/trade/trade.service';
 import { InvestorProfile } from '../../../investor/investor.entity';
 
@@ -40,13 +42,12 @@ export class MarketplaceHandler {
   private async findListingByIdOrTopicHash(
     manager: EntityManager,
     listingIdOrHash: string,
+    txHash?: string,
   ): Promise<SecondaryMarketListing | null> {
     const clean = String(listingIdOrHash || '').trim();
-    if (!clean) return null;
-
     const listingRepo = manager.getRepository(SecondaryMarketListing);
 
-    if (UUID_REGEX.test(clean)) {
+    if (clean && UUID_REGEX.test(clean)) {
       return listingRepo
         .createQueryBuilder('listing')
         .setLock('pessimistic_write')
@@ -54,7 +55,21 @@ export class MarketplaceHandler {
         .getOne();
     }
 
-    if (BYTES32_REGEX.test(clean)) {
+    if (txHash && ethers.isHexString(txHash, 32)) {
+      const tradeByHash = await manager.getRepository(Trade).findOne({
+        where: { txHash: txHash.toLowerCase() },
+      });
+      if (tradeByHash?.listingId && UUID_REGEX.test(tradeByHash.listingId)) {
+        const byTrade = await listingRepo
+          .createQueryBuilder('listing')
+          .setLock('pessimistic_write')
+          .where('listing.id = :id', { id: tradeByHash.listingId })
+          .getOne();
+        if (byTrade) return byTrade;
+      }
+    }
+
+    if (clean && BYTES32_REGEX.test(clean)) {
       const normalizedHash = clean.toLowerCase();
       const candidates = await listingRepo
         .createQueryBuilder('listing')
@@ -112,6 +127,35 @@ export class MarketplaceHandler {
     );
   }
 
+  private async resolveEffectiveListingId(
+    listingId: string,
+    normalizedTxHash: string,
+  ): Promise<string> {
+    const clean = String(listingId || '').trim();
+    if (UUID_REGEX.test(clean)) return clean;
+
+    if (normalizedTxHash && ethers.isHexString(normalizedTxHash, 32)) {
+      const existingTrade = await this.dataSource.getRepository(Trade).findOne({
+        where: { txHash: normalizedTxHash },
+      });
+      if (
+        existingTrade?.listingId &&
+        UUID_REGEX.test(existingTrade.listingId)
+      ) {
+        return existingTrade.listingId;
+      }
+    }
+
+    const resolvedListing = await this.dataSource.transaction(async (manager) =>
+      this.findListingByIdOrTopicHash(manager, clean, normalizedTxHash),
+    );
+    if (resolvedListing?.id) {
+      return resolvedListing.id;
+    }
+
+    return clean;
+  }
+
   async handleListingCreated(
     listingId: string,
     seller: string,
@@ -125,7 +169,11 @@ export class MarketplaceHandler {
     );
 
     await this.dataSource.transaction(async (manager) => {
-      const listing = await this.findListingByIdOrTopicHash(manager, listingId);
+      const listing = await this.findListingByIdOrTopicHash(
+        manager,
+        listingId,
+        normalizedTxHash,
+      );
 
       if (!listing) {
         this.logger.warn(
@@ -175,7 +223,11 @@ export class MarketplaceHandler {
 
     await this.dataSource.transaction(async (manager) => {
       const listingRepo = manager.getRepository(SecondaryMarketListing);
-      const listing = await this.findListingByIdOrTopicHash(manager, listingId);
+      const listing = await this.findListingByIdOrTopicHash(
+        manager,
+        listingId,
+        normalizedTxHash,
+      );
 
       if (!listing) {
         this.logger.warn(
@@ -214,6 +266,53 @@ export class MarketplaceHandler {
     });
   }
 
+  private async syncTradeExecutedIdempotently(
+    eventLabel: 'TradeExecuted' | 'OnChainTradeExecuted',
+    listingId: string,
+    buyer: string,
+    txHash: string,
+  ): Promise<void> {
+    const normalizedTxHash = this.normalizeTxHash(txHash);
+    const buyerProfile = await this.resolveBuyerByAddressOrId(buyer);
+    const effectiveListingId = await this.resolveEffectiveListingId(
+      listingId,
+      normalizedTxHash,
+    );
+
+    if (normalizedTxHash && ethers.isHexString(normalizedTxHash, 32)) {
+      const existingByHash = await this.dataSource
+        .getRepository(Trade)
+        .findOne({
+          where: { txHash: normalizedTxHash },
+          relations: ['buyer'],
+        });
+
+      if (existingByHash && existingByHash.status === TradeStatus.COMPLETED) {
+        const sameBuyer = existingByHash.buyerId === buyerProfile.id;
+        const sameListing =
+          !UUID_REGEX.test(effectiveListingId) ||
+          existingByHash.listingId === effectiveListingId;
+
+        if (sameBuyer && sameListing) {
+          this.logger.log(
+            `[${eventLabel}] Idempotent replay: tx ${normalizedTxHash} already COMPLETED for trade ${existingByHash.id}.`,
+          );
+          return;
+        }
+
+        const conflictMsg = `Tx ${normalizedTxHash} is already COMPLETED for trade ${existingByHash.id} (buyer=${existingByHash.buyerId}, listing=${existingByHash.listingId}); refusing conflicting sync for buyer=${buyerProfile.id}, listing=${effectiveListingId}.`;
+        this.logger.error(conflictMsg);
+        throw new ConflictException(conflictMsg);
+      }
+    }
+
+    await this.tradeService.syncOnChainTrade(
+      effectiveListingId,
+      buyerProfile,
+      normalizedTxHash,
+    );
+  }
+
   async handleTradeExecuted(
     listingId: string,
     seller: string,
@@ -227,13 +326,12 @@ export class MarketplaceHandler {
     );
 
     try {
-      const buyerProfile = await this.resolveBuyerByAddressOrId(buyer);
-      await this.tradeService.syncOnChainTrade(
+      await this.syncTradeExecutedIdempotently(
+        'TradeExecuted',
         listingId,
-        buyerProfile,
+        buyer,
         normalizedTxHash,
       );
-
       this.logger.log(
         `Off-chain escrow/trade settled & synchronized via indexer for listing ${listingId}`,
       );
@@ -258,13 +356,12 @@ export class MarketplaceHandler {
     );
 
     try {
-      const buyerProfile = await this.resolveBuyerByAddressOrId(buyer);
-      await this.tradeService.syncOnChainTrade(
+      await this.syncTradeExecutedIdempotently(
+        'OnChainTradeExecuted',
         listingId,
-        buyerProfile,
+        buyer,
         normalizedTxHash,
       );
-
       this.logger.log(
         `On-chain trade fulfillment successfully synchronized via indexer for listing ${listingId}`,
       );

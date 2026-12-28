@@ -45,6 +45,21 @@ export class InvestmentHandler {
     }
 
     await this.dataSource.transaction(async (manager: EntityManager) => {
+      const effectInserted = await manager
+        .createQueryBuilder()
+        .insert()
+        .into('settlement_effects')
+        .values({ effectKey: `indexer-tx:${normalizedTxHash}` })
+        .orIgnore()
+        .execute();
+
+      if (effectInserted.identifiers.length === 0) {
+        this.logger.warn(
+          `Indexer tx ${normalizedTxHash} already settled; skipping duplicate mutation.`,
+        );
+        return;
+      }
+
       const existingInvestment = await manager
         .createQueryBuilder(Investment, 'inv')
         .setLock('pessimistic_write')
@@ -66,6 +81,8 @@ export class InvestmentHandler {
           existingInvestment.status = InvestmentStatus.CONFIRMED;
           existingInvestment.txHash = normalizedTxHash;
           existingInvestment.blockNumber = String(blockNumber);
+          existingInvestment.failureReason = undefined;
+          existingInvestment.failedAt = undefined;
           existingInvestment.confirmedAt =
             existingInvestment.confirmedAt || new Date();
           await manager.save(Investment, existingInvestment);
@@ -133,7 +150,7 @@ export class InvestmentHandler {
         return;
       }
 
-      const unitPrice = Number(token?.sharePrice || product.unitPrice || 0);
+      const unitPrice = Number(product.unitPrice || token?.sharePrice || 0);
       const totalCost = parsedUnits * unitPrice;
 
       const deductAvailableSharesIfNeeded = async (
@@ -161,6 +178,7 @@ export class InvestmentHandler {
       const applyTrancheFundingAndOwnership = async (
         unitsToAllocate: number,
         costToAdd: number,
+        settlementRef: string,
       ): Promise<void> => {
         const lockedProduct = await manager
           .createQueryBuilder(InvestmentProduct, 'p')
@@ -192,6 +210,7 @@ export class InvestmentHandler {
           unitsToAllocate,
           manager,
           product.id,
+          settlementRef,
         );
       };
 
@@ -202,13 +221,13 @@ export class InvestmentHandler {
         .andWhere('inv.status IN (:...statuses)', {
           statuses: [InvestmentStatus.PENDING, InvestmentStatus.PROCESSING],
         })
-        .andWhere('inv.txHash IS NULL')
+        .andWhere('(inv.txHash IS NULL OR inv.txHash NOT LIKE :hexPrefix)', {
+          hexPrefix: '0x%',
+        })
+        .andWhere('inv.productId = :productId', { productId: product.id })
         .andWhere(
-          '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
-          {
-            vault: treasuryAddress,
-            productId: product.id,
-          },
+          '(inv.expectedVaultAddress IS NULL OR LOWER(inv.expectedVaultAddress) = LOWER(:vault))',
+          { vault: treasuryAddress },
         )
         .orderBy('inv.createdAt', 'ASC')
         .getOne();
@@ -221,10 +240,16 @@ export class InvestmentHandler {
         activeIntent.productId = activeIntent.productId || product.id;
         activeIntent.blockNumber = String(blockNumber);
         activeIntent.status = InvestmentStatus.CONFIRMED;
+        activeIntent.failureReason = undefined;
+        activeIntent.failedAt = undefined;
         activeIntent.confirmedAt = new Date();
         await manager.save(Investment, activeIntent);
 
-        await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
+        await applyTrancheFundingAndOwnership(
+          allocatedUnits,
+          allocatedCost,
+          `inv:${activeIntent.id}:${normalizedTxHash}`,
+        );
 
         this.logger.log(
           `[InvestmentIndexer] Confirmed active investment intent ${activeIntent.id} | Shares Allocated | Tx: ${txHash}`,
@@ -248,12 +273,10 @@ export class InvestmentHandler {
               .andWhere('(inv.txHash IS NULL OR LOWER(inv.txHash) = :txHash)', {
                 txHash: normalizedTxHash,
               })
+              .andWhere('inv.productId = :productId', { productId: product.id })
               .andWhere(
-                '(LOWER(inv.expectedVaultAddress) = LOWER(:vault) OR inv.productId = :productId)',
-                {
-                  vault: treasuryAddress,
-                  productId: product.id,
-                },
+                '(inv.expectedVaultAddress IS NULL OR LOWER(inv.expectedVaultAddress) = LOWER(:vault))',
+                { vault: treasuryAddress },
               )
               .orderBy('inv.createdAt', 'DESC')
               .getOne();
@@ -262,12 +285,14 @@ export class InvestmentHandler {
         const allocatedUnits = Number(timedOutIntent.units || parsedUnits);
         const allocatedCost = Number(timedOutIntent.amount || totalCost);
 
-        const reserved = await deductAvailableSharesIfNeeded(
-          allocatedUnits,
-          true,
-        );
-        if (!reserved) {
-          return;
+        if (timedOutIntent.failedAt) {
+          const reserved = await deductAvailableSharesIfNeeded(
+            allocatedUnits,
+            true,
+          );
+          if (!reserved) {
+            return;
+          }
         }
 
         timedOutIntent.txHash = normalizedTxHash;
@@ -278,7 +303,11 @@ export class InvestmentHandler {
         timedOutIntent.failureReason = `${timedOutIntent.failureReason ? `${timedOutIntent.failureReason} | ` : ''}Late on-chain tx ${txHash} confirmed after timeout`;
         await manager.save(Investment, timedOutIntent);
 
-        await applyTrancheFundingAndOwnership(allocatedUnits, allocatedCost);
+        await applyTrancheFundingAndOwnership(
+          allocatedUnits,
+          allocatedCost,
+          `inv:${timedOutIntent.id}:${normalizedTxHash}`,
+        );
 
         this.logger.log(
           `[InvestmentIndexer Late Settlement] Confirmed previously timed-out intent ${timedOutIntent.id} | Tx: ${txHash}`,
@@ -287,7 +316,6 @@ export class InvestmentHandler {
       }
 
       await deductAvailableSharesIfNeeded(parsedUnits, false);
-      await applyTrancheFundingAndOwnership(parsedUnits, totalCost);
 
       const newInvestment = manager.create(Investment, {
         investor,
@@ -303,10 +331,15 @@ export class InvestmentHandler {
         txHash: normalizedTxHash,
       });
 
-      await manager.save(Investment, newInvestment);
+      const savedNew = await manager.save(Investment, newInvestment);
+      await applyTrancheFundingAndOwnership(
+        parsedUnits,
+        totalCost,
+        `inv:${savedNew.id}:${normalizedTxHash}`,
+      );
 
-      this.logger.log(
-        `[InvestmentIndexer Self-Healed] Synced token release for wallet ${recipientWallet} | Tx: ${txHash} | Block: ${blockNumber}`,
+      this.logger.warn(
+        `[InvestmentIndexer Self-Healed] Synced unattributed token release for wallet ${recipientWallet} | Tx: ${txHash} | Block: ${blockNumber}`,
       );
     });
   }

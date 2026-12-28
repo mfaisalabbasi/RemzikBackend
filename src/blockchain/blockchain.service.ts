@@ -58,7 +58,11 @@ export class BlockchainService implements OnModuleInit {
 
   private readonly treasuryVaultInterface = new ethers.Interface([
     'function deposit(address stablecoin, uint256 amount) external',
-    'event StablecoinDeposited(address indexed investor, bytes32 indexed propertyId, address indexed stablecoin, uint256 amount, uint256 timestamp)',
+    'function previewDeposit(address stablecoin, uint256 amount) view returns (uint256)',
+    'function setTokenPriceInStableUnits(uint256 _priceInStableUnits) external',
+    'function setStablecoinPriceInUnits(address stablecoin, uint256 _priceInUnits) external',
+    'function tokenPriceInStableUnits() view returns (uint256)',
+    'event StablecoinDeposited(address indexed investor, bytes32 indexed propertyId, address indexed stablecoin, uint256 amount, uint256 tokensTransferred, uint256 timestamp)',
   ]);
 
   private readonly erc20Interface = new ethers.Interface([
@@ -728,6 +732,78 @@ export class BlockchainService implements OnModuleInit {
     };
   }
 
+  async previewTreasuryVaultDeposit(
+    treasuryVaultAddress: string,
+    stablecoinAddress: string,
+    amountWei: bigint,
+  ): Promise<bigint> {
+    const vault = this.normalizeAddress(
+      treasuryVaultAddress,
+      'treasuryVaultAddress',
+    );
+    const stablecoin = this.normalizeAddress(
+      stablecoinAddress,
+      'stablecoinAddress',
+    );
+    const contract = new ethers.Contract(
+      vault,
+      this.treasuryVaultInterface,
+      this.provider,
+    );
+    const quoted = (await contract.previewDeposit(stablecoin, amountWei)) as
+      | string
+      | number
+      | bigint;
+    return BigInt(quoted);
+  }
+
+  async configureTreasuryVaultPrice(params: {
+    treasuryVaultAddress: string;
+    priceInStableUnits: string | bigint;
+    stablecoinAddress?: string;
+    operationKey?: string;
+  }): Promise<ethers.TransactionReceipt> {
+    const vault = this.normalizeAddress(
+      params.treasuryVaultAddress,
+      'treasuryVaultAddress',
+    );
+    const price = BigInt(params.priceInStableUnits);
+    if (price <= 0n) {
+      throw new Error('Vault token price must be greater than zero.');
+    }
+
+    if (params.stablecoinAddress) {
+      const stablecoin = this.normalizeAddress(
+        params.stablecoinAddress,
+        'stablecoinAddress',
+      );
+      const { receipt } = await this.submitAdminTx({
+        operationType: 'SET_VAULT_STABLECOIN_PRICE',
+        operationKey:
+          params.operationKey ??
+          `vault-price:${vault}:${stablecoin.toLowerCase()}:${price.toString()}`,
+        targetContract: vault,
+        encodedData: this.treasuryVaultInterface.encodeFunctionData(
+          'setStablecoinPriceInUnits',
+          [stablecoin, price],
+        ),
+      });
+      return receipt;
+    }
+
+    const { receipt } = await this.submitAdminTx({
+      operationType: 'SET_VAULT_PRICE',
+      operationKey:
+        params.operationKey ?? `vault-price:${vault}:${price.toString()}`,
+      targetContract: vault,
+      encodedData: this.treasuryVaultInterface.encodeFunctionData(
+        'setTokenPriceInStableUnits',
+        [price],
+      ),
+    });
+    return receipt;
+  }
+
   async getTokenDecimals(tokenAddress: string): Promise<number> {
     const normalized = this.normalizeAddress(tokenAddress, 'tokenAddress');
     const tokenContract = new ethers.Contract(
@@ -920,6 +996,44 @@ export class BlockchainService implements OnModuleInit {
       };
     }
 
+    let tokensTransferredWei: bigint | undefined;
+    for (const log of receipt.logs) {
+      if (log.address.toLowerCase() !== expectedTarget.toLowerCase()) continue;
+      try {
+        const parsed = this.treasuryVaultInterface.parseLog({
+          topics: [...log.topics],
+          data: log.data,
+        });
+        if (parsed?.name === 'StablecoinDeposited') {
+          tokensTransferredWei = BigInt(
+            parsed.args.tokensTransferred as string | number | bigint,
+          );
+          break;
+        }
+      } catch {
+        // Ignore unrelated logs.
+      }
+    }
+
+    if (params.expectedTokenAmountWei !== undefined) {
+      if (
+        tokensTransferredWei === undefined ||
+        tokensTransferredWei !== params.expectedTokenAmountWei
+      ) {
+        return {
+          success: false,
+          status: 'INVALID' as const,
+          reason:
+            'Asset token transfer amount does not match the investment intent.',
+          txHash,
+          sender: tx.from,
+          target: tx.to,
+          stablecoinAmountWei: decodedAmount,
+          tokensTransferredWei,
+        };
+      }
+    }
+
     return {
       success: true,
       status: 'CONFIRMED' as const,
@@ -927,6 +1041,7 @@ export class BlockchainService implements OnModuleInit {
       sender: tx.from,
       target: tx.to,
       stablecoinAmountWei: decodedAmount,
+      tokensTransferredWei,
     };
   }
 
@@ -1090,17 +1205,30 @@ export class BlockchainService implements OnModuleInit {
     purchaseAmount: string | bigint,
     tradeId?: string,
   ): Promise<ethers.TransactionReceipt> {
+    const normalizedBuyer = this.normalizeAddress(buyerAddress, 'buyerAddress');
+    const amountBigInt = BigInt(purchaseAmount);
+    if (amountBigInt <= 0n) {
+      throw new Error('Settlement purchaseAmount must be greater than zero.');
+    }
+
     const { receipt } = await this.submitAdminTx({
       operationType: 'SETTLE_TRADE',
       operationKey: tradeId
         ? `settle:${tradeId}`
-        : `settle:${listingId}:${buyerAddress}`,
+        : `settle:${listingId}:${normalizedBuyer.toLowerCase()}`,
       targetContract: this.marketplaceAddress,
       encodedData: this.marketplaceInterface.encodeFunctionData(
         'releaseOffChainEscrowTrade',
-        [listingId, buyerAddress, BigInt(purchaseAmount)],
+        [listingId, normalizedBuyer, amountBigInt],
       ),
     });
+
+    if (!receipt || receipt.status !== 1) {
+      throw new InternalServerErrorException(
+        `Settlement transaction reverted for listing ${listingId}.`,
+      );
+    }
+
     return receipt;
   }
 
@@ -1693,24 +1821,39 @@ export class BlockchainService implements OnModuleInit {
   ): Promise<{ min: bigint; max: bigint }> {
     const oracleAddress =
       this.priceOracleAddress ||
-      this.normalizeAddress(
-        this.configService.get<string>('PRICE_ORACLE_CONTRACT_ADDRESS') || '',
-        'PRICE_ORACLE_CONTRACT_ADDRESS',
-      );
-    const contract = new ethers.Contract(
+      this.configService.get<string>('PRICE_ORACLE_CONTRACT_ADDRESS') ||
+      '';
+    if (!oracleAddress || !ethers.isAddress(oracleAddress)) {
+      return { min: 0n, max: 0n };
+    }
+
+    const normalizedOracle = this.normalizeAddress(
       oracleAddress,
-      [
-        'function getPriceBand(address token) external view returns (uint256, uint256)',
-      ],
-      this.provider,
+      'PRICE_ORACLE_CONTRACT_ADDRESS',
     );
-    const [min, max] = (await contract.getPriceBand(tokenAddress)) as [
-      unknown,
-      unknown,
-    ];
-    return {
-      min: BigInt(min as string | number | bigint),
-      max: BigInt(max as string | number | bigint),
-    };
+    const normalizedToken = this.normalizeAddress(tokenAddress, 'tokenAddress');
+
+    try {
+      const contract = new ethers.Contract(
+        normalizedOracle,
+        [
+          'function getPriceBand(address token) external view returns (uint256, uint256)',
+        ],
+        this.provider,
+      );
+      const [min, max] = (await contract.getPriceBand(normalizedToken)) as [
+        unknown,
+        unknown,
+      ];
+      return {
+        min: BigInt(min as string | number | bigint),
+        max: BigInt(max as string | number | bigint),
+      };
+    } catch (error: unknown) {
+      this.logger.warn(
+        `Oracle getPriceBand unavailable for ${normalizedToken}: ${this.formatError(error)}`,
+      );
+      return { min: 0n, max: 0n };
+    }
   }
 }

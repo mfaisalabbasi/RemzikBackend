@@ -43,6 +43,32 @@ export class OwnershipService {
     return { investorId, assetId };
   }
 
+  private async findOwnershipForUpdate(
+    repo: Repository<Ownership>,
+    investorId: string,
+    assetId: string,
+    productId: string | null,
+    lockMode: boolean,
+  ): Promise<Ownership | null> {
+    const qb = repo.createQueryBuilder('ownership');
+    if (lockMode) {
+      qb.setLock('pessimistic_write');
+    }
+
+    qb.where('ownership.investorId = :investorId', { investorId }).andWhere(
+      'ownership.assetId = :assetId',
+      { assetId },
+    );
+
+    if (productId) {
+      qb.andWhere('ownership.productId = :productId', { productId });
+    } else {
+      qb.andWhere('ownership.productId IS NULL');
+    }
+
+    return qb.getOne();
+  }
+
   async getInvestorByUserId(userId: string): Promise<InvestorProfile> {
     const investor = await this.investorRepo.findOne({
       where: { user: { id: userId } },
@@ -62,37 +88,74 @@ export class OwnershipService {
     shares: number,
     manager?: EntityManager,
     productId?: string | null,
+    settlementRef?: string,
   ): Promise<void> {
-    const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
     const numericShares = Number(shares);
 
-    const ownership = await repo.findOne({
-      where: this.buildOwnershipWhere(investor.id, asset.id, resolvedProductId),
-    });
-
-    if (ownership) {
-      ownership.shares = Number(ownership.shares) + numericShares;
-      ownership.units = Number(ownership.units) + numericShares;
-      if (resolvedProductId && !ownership.productId) {
-        ownership.productId = resolvedProductId;
-      }
-      await repo.save(ownership);
-    } else {
-      const newOwnership = repo.create({
-        investor,
-        investorId: investor.id,
-        asset,
-        assetId: asset.id,
-        product: resolvedProductId
-          ? ({ id: resolvedProductId } as InvestmentProduct)
-          : null,
-        productId: resolvedProductId,
-        shares: numericShares,
-        units: numericShares,
-      });
-      await repo.save(newOwnership);
+    if (!Number.isFinite(numericShares) || numericShares <= 0) {
+      throw new BadRequestException('Invalid shares amount.');
     }
+
+    const executeMutation = async (txManager: EntityManager) => {
+      if (settlementRef) {
+        const inserted = await txManager
+          .createQueryBuilder()
+          .insert()
+          .into('settlement_effects')
+          .values({
+            effectKey: `ownership:${settlementRef}`,
+          })
+          .orIgnore()
+          .execute();
+
+        if (inserted.identifiers.length === 0) {
+          this.logger.warn(
+            `Skipping duplicate ownership allocation for ref=${settlementRef}`,
+          );
+          return false;
+        }
+      }
+
+      const txRepo = txManager.getRepository(Ownership);
+      const ownership = await this.findOwnershipForUpdate(
+        txRepo,
+        investor.id,
+        asset.id,
+        resolvedProductId,
+        true,
+      );
+
+      if (ownership) {
+        ownership.shares = Number(ownership.shares) + numericShares;
+        ownership.units = Number(ownership.units) + numericShares;
+        if (resolvedProductId && !ownership.productId) {
+          ownership.productId = resolvedProductId;
+        }
+        await txRepo.save(ownership);
+      } else {
+        const newOwnership = txRepo.create({
+          investor,
+          investorId: investor.id,
+          asset,
+          assetId: asset.id,
+          product: resolvedProductId
+            ? ({ id: resolvedProductId } as InvestmentProduct)
+            : null,
+          productId: resolvedProductId,
+          shares: numericShares,
+          units: numericShares,
+        });
+        await txRepo.save(newOwnership);
+      }
+      return true;
+    };
+
+    const applied = manager
+      ? await executeMutation(manager)
+      : await this.ownershipRepo.manager.transaction(executeMutation);
+
+    if (!applied) return;
 
     try {
       const activeManager = manager || this.ownershipRepo.manager;
@@ -129,35 +192,52 @@ export class OwnershipService {
     manager?: EntityManager,
     productId?: string | null,
   ): Promise<void> {
-    const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
     const numericUnits = Number(units);
 
-    let ownership = await repo.findOne({
-      where: this.buildOwnershipWhere(investorId, assetId, resolvedProductId),
-      relations: ['asset'],
-    });
-
-    // Only fall back to a legacy un-scoped row (productId IS NULL) if a tranche row wasn't found.
-    if (!ownership && resolvedProductId) {
-      ownership = await repo.findOne({
-        where: { investorId, assetId, productId: IsNull() },
-        relations: ['asset'],
-      });
+    if (!Number.isFinite(numericUnits) || numericUnits <= 0) {
+      throw new BadRequestException('Invalid units amount.');
     }
 
-    if (!ownership) {
-      throw new BadRequestException(
-        `Ownership record not found for Investor: ${investorId}`,
+    const executeMutation = async (txManager: EntityManager) => {
+      const txRepo = txManager.getRepository(Ownership);
+      let ownership = await this.findOwnershipForUpdate(
+        txRepo,
+        investorId,
+        assetId,
+        resolvedProductId,
+        true,
       );
-    }
 
-    if (Number(ownership.units) < numericUnits) {
-      throw new BadRequestException('Insufficient units to remove');
-    }
+      if (!ownership && resolvedProductId) {
+        ownership = await this.findOwnershipForUpdate(
+          txRepo,
+          investorId,
+          assetId,
+          null,
+          true,
+        );
+      }
 
-    ownership.units = Number(ownership.units) - numericUnits;
-    await repo.save(ownership);
+      if (!ownership) {
+        throw new BadRequestException(
+          `Ownership record not found for Investor: ${investorId}`,
+        );
+      }
+
+      if (Number(ownership.units) < numericUnits) {
+        throw new BadRequestException('Insufficient units to remove');
+      }
+
+      ownership.units = Number(ownership.units) - numericUnits;
+      await txRepo.save(ownership);
+    };
+
+    if (manager) {
+      await executeMutation(manager);
+    } else {
+      await this.ownershipRepo.manager.transaction(executeMutation);
+    }
 
     try {
       const activeManager = manager || this.ownershipRepo.manager;
@@ -194,9 +274,12 @@ export class OwnershipService {
     manager?: EntityManager,
     productId?: string | null,
   ): Promise<void> {
-    const repo = this.getRepo(manager);
     const resolvedProductId = productId ?? null;
     const numericUnits = Number(units);
+
+    if (!Number.isFinite(numericUnits) || numericUnits <= 0) {
+      throw new BadRequestException('Invalid units amount.');
+    }
 
     const investorProfile =
       typeof investor === 'string'
@@ -209,34 +292,43 @@ export class OwnershipService {
             },
           )) || investor;
 
-    const ownership = await repo.findOne({
-      where: this.buildOwnershipWhere(
+    const executeMutation = async (txManager: EntityManager) => {
+      const txRepo = txManager.getRepository(Ownership);
+      const ownership = await this.findOwnershipForUpdate(
+        txRepo,
         investorProfile.id,
         assetId,
         resolvedProductId,
-      ),
-    });
+        true,
+      );
 
-    if (ownership) {
-      ownership.units = Number(ownership.units) + numericUnits;
-      if (resolvedProductId && !ownership.productId) {
-        ownership.productId = resolvedProductId;
+      if (ownership) {
+        ownership.units = Number(ownership.units) + numericUnits;
+        if (resolvedProductId && !ownership.productId) {
+          ownership.productId = resolvedProductId;
+        }
+        await txRepo.save(ownership);
+      } else {
+        const newOwnership = txRepo.create({
+          investor: investorProfile,
+          investorId: investorProfile.id,
+          asset: { id: assetId } as Asset,
+          assetId,
+          product: resolvedProductId
+            ? ({ id: resolvedProductId } as InvestmentProduct)
+            : null,
+          productId: resolvedProductId,
+          shares: numericUnits,
+          units: numericUnits,
+        });
+        await txRepo.save(newOwnership);
       }
-      await repo.save(ownership);
+    };
+
+    if (manager) {
+      await executeMutation(manager);
     } else {
-      const newOwnership = repo.create({
-        investor: investorProfile,
-        investorId: investorProfile.id,
-        asset: { id: assetId } as Asset,
-        assetId,
-        product: resolvedProductId
-          ? ({ id: resolvedProductId } as InvestmentProduct)
-          : null,
-        productId: resolvedProductId,
-        shares: numericUnits,
-        units: numericUnits,
-      });
-      await repo.save(newOwnership);
+      await this.ownershipRepo.manager.transaction(executeMutation);
     }
 
     try {
@@ -281,7 +373,7 @@ export class OwnershipService {
 
     if (productId) {
       const trancheOwnership = await this.ownershipRepo.findOne({
-        where: { investorId: investor.id, assetId, productId },
+        where: this.buildOwnershipWhere(investor.id, assetId, productId),
       });
       return trancheOwnership?.units ? Number(trancheOwnership.units) : 0;
     }
