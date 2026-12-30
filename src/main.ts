@@ -60,7 +60,7 @@ async function bootstrap() {
 
   const port = Number(configService.get<number>('PORT')) || 4000;
   console.log(`[3/3] Binding HTTP server to port ${port}...`);
-  await app.listen(port);
+  await app.listen(port, '0.0.0.0');
   // Local startup log (kept commented for reference):
   // console.log(`🚀 Backend running at http://localhost:${port}`);
   console.log(`Backend running on port ${port}`);
