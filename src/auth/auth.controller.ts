@@ -29,6 +29,31 @@ export class AuthController {
     private readonly walletProvisionService: WalletProvisionService,
   ) {}
 
+  private getCookieOptions(req: Request, includeMaxAge = false) {
+    const forwardedProto = String(
+      req.headers['x-forwarded-proto'] || '',
+    ).toLowerCase();
+    const isHttps = req.secure || forwardedProto.includes('https');
+
+    const originHeader = String(req.headers.origin || '').toLowerCase();
+    const hostHeader = String(req.headers.host || '').toLowerCase();
+    const isLocalRequest =
+      originHeader.includes('localhost') ||
+      originHeader.includes('127.0.0.1') ||
+      hostHeader.includes('localhost') ||
+      hostHeader.includes('127.0.0.1');
+
+    const useCrossSiteCookie = isHttps && !isLocalRequest;
+
+    return {
+      httpOnly: true,
+      secure: useCrossSiteCookie,
+      sameSite: (useCrossSiteCookie ? 'none' : 'lax') as 'none' | 'lax',
+      path: '/',
+      ...(includeMaxAge ? { maxAge: 1000 * 60 * 60 * 24 } : {}),
+    };
+  }
+
   /**
    * Public JWKS Endpoint
    * Flat route to avoid NestJS routing conflicts with dots and slashes.
@@ -67,17 +92,16 @@ export class AuthController {
   @Post('login')
   async login(
     @Body() dto: LoginDto,
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
     const result = await this.authService.login(dto.email, dto.password);
 
-    res.cookie('accessToken', result.accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 1000 * 60 * 60 * 24,
-    });
+    res.cookie(
+      'accessToken',
+      result.accessToken,
+      this.getCookieOptions(req, true),
+    );
 
     return {
       accessToken: result.accessToken,
@@ -110,13 +134,8 @@ export class AuthController {
   }
 
   @Post('logout')
-  logout(@Res({ passthrough: true }) res: Response) {
-    res.clearCookie('accessToken', {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      path: '/',
-    });
+  logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    res.clearCookie('accessToken', this.getCookieOptions(req, false));
 
     return { message: 'Logged out successfully' };
   }
